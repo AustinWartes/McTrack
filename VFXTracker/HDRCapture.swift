@@ -21,7 +21,11 @@ private enum HDRBake {
         let w = 4096, h = 2048
         var data = Data("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y \(h) +X \(w)\n".utf8)
         let views = shots.map { simd_inverse($0.pose) }
-        let longitude = (0..<w).map { (Double($0)+0.5)/Double(w)*2*Double.pi-Double.pi }
+        let fullTurn: Double = 2.0 * Double.pi
+        let longitude: [Double] = (0..<w).map { x -> Double in
+            let fraction: Double = (Double(x) + 0.5) / Double(w)
+            return fraction * fullTurn - Double.pi
+        }
         var missing = 0
         for y in 0..<h {
             let lat = Double.pi/2-(Double(y)+0.5)/Double(h)*Double.pi
@@ -38,11 +42,26 @@ private enum HDRBake {
                     let v = s.k.columns.2.y-s.k.columns.1.y*q.y/z
                     if u < 1 || v < 1 || u >= Float(s.w-2) || v >= Float(s.h-2) { continue }
                     let edge = min(min(u,Float(s.w-1)-u),min(v,Float(s.h-1)-v))
-                    let weight = min(1,edge/Float(min(s.w,s.h))*8)*z*z*z*z
+                    let shortSide: Float = Float(min(s.w, s.h))
+                    let feather: Float = min(Float(1), (edge / shortSide) * Float(8))
+                    let z2: Float = z * z
+                    let weight: Float = feather * (z2 * z2)
                     let ix = Int(u), iy = Int(v), fx = u-Float(ix), fy = v-Float(iy)
                     func pixel(_ xx: Int,_ yy: Int) -> SIMD3<Float> { let j = (yy*s.w+xx)*3; return SIMD3(s.rgb[j],s.rgb[j+1],s.rgb[j+2]) }
-                    let p = (pixel(ix,iy)*(1-fx)+pixel(ix+1,iy)*fx)*(1-fy)+(pixel(ix,iy+1)*(1-fx)+pixel(ix+1,iy+1)*fx)*fy
-                    sum += p*weight; total += weight
+                    let wx: Float = 1.0 - fx
+                    let wy: Float = 1.0 - fy
+                    let a0: SIMD3<Float> = pixel(ix, iy) * wx
+                    let a1: SIMD3<Float> = pixel(ix + 1, iy) * fx
+                    let b0: SIMD3<Float> = pixel(ix, iy + 1) * wx
+                    let b1: SIMD3<Float> = pixel(ix + 1, iy + 1) * fx
+                    let top: SIMD3<Float> = a0 + a1
+                    let bottom: SIMD3<Float> = b0 + b1
+                    let topWeighted: SIMD3<Float> = top * wy
+                    let bottomWeighted: SIMD3<Float> = bottom * fy
+                    let p: SIMD3<Float> = topWeighted + bottomWeighted
+                    let contribution: SIMD3<Float> = p * weight
+                    sum += contribution
+                    total += weight
                 }
                 if total <= 0 { missing += 1; continue }
                 let p = sum/total, peak = max(p.x,max(p.y,p.z))
