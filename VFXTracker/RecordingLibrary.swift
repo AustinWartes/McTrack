@@ -3,18 +3,40 @@ import AVKit
 import AVFoundation
 import simd
 
+enum LibraryNames {
+    static func read(_ folder: URL, fallback: String) -> String {
+        (try? String(contentsOf:folder.appendingPathComponent("display_name.txt"),encoding:.utf8)) ?? fallback
+    }
+    static func write(_ name: String,to folder: URL) throws {
+        let clean = name.trimmingCharacters(in:.whitespacesAndNewlines)
+        let url = folder.appendingPathComponent("display_name.txt")
+        if clean.isEmpty { if FileManager.default.fileExists(atPath:url.path) { try FileManager.default.removeItem(at:url) } }
+        else { try clean.write(to:url,atomically:true,encoding:.utf8) }
+    }
+}
 struct RecordingLibrary: View {
     @ObservedObject var store: TrackingStore
     var close: () -> Void
+    var embedded = false
+    @State private var rename: URL?
+    @State private var name = ""
+    @State private var revision = 0
+    @State private var error: String?
     var body: some View {
         NavigationStack {
             List(store.takes, id: \.path) { folder in
                 NavigationLink { TakePlayback(folder: folder) } label: {
-                    Label(folder.lastPathComponent, systemImage: "film").font(.subheadline)
-                }
-            }
+                    Label(LibraryNames.read(folder,fallback:folder.lastPathComponent), systemImage: "film").font(.subheadline)
+                }.swipeActions(edge:.trailing,allowsFullSwipe:false) { Button { name = LibraryNames.read(folder,fallback:folder.lastPathComponent); rename = folder } label: { Label("Rename",systemImage:"pencil") }.tint(.gray) }
+                .contextMenu { Button("Rename",systemImage:"pencil") { name = LibraryNames.read(folder,fallback:folder.lastPathComponent); rename = folder } }
+            }.id(revision)
+            .alert("Rename recording",isPresented:Binding(get:{rename != nil},set:{if !$0 {rename = nil}})) {
+                TextField("Name",text:$name)
+                Button("Save") { if let folder = rename { do { try LibraryNames.write(name,to:folder); revision += 1 } catch { self.error = error.localizedDescription } }; rename = nil }
+                Button("Cancel",role:.cancel) { rename = nil }
+            }.alert("Could not rename",isPresented:Binding(get:{error != nil},set:{if !$0 {error = nil}})) { Button("OK") {error = nil} } message: {Text(error ?? "")}
             .navigationTitle("Recordings")
-            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done", action: close) } }
+            .toolbar { if !embedded { ToolbarItem(placement: .topBarTrailing) { Button("Done", action: close) } } }
             .overlay { if store.takes.isEmpty { ContentUnavailableView("No recordings", systemImage: "film", description: Text("Start shooting to create a recording.")) } }
             .onAppear { store.refreshTakes() }
         }
@@ -151,7 +173,7 @@ private struct TakePlayback: View {
             HStack { Button { if data.playing { data.player.pause() } else { if data.time >= data.duration-0.05 { data.player.seek(to:.zero) }; data.player.play() } } label: { Image(systemName:data.playing ? "pause.fill":"play.fill").frame(width:32) }; Slider(value:Binding(get:{min(data.time,max(data.duration,0.01))},set:{ data.time=$0; data.player.seek(to:CMTime(seconds:$0,preferredTimescale:60000),toleranceBefore:.zero,toleranceAfter:.zero) }),in:0...max(data.duration,0.01)); Text(String(format:"%.1fs",data.time)).font(.caption.monospacedDigit()) }
             HStack { Toggle("Origin",isOn:$origin); Toggle("Tags",isOn:$tags).disabled(data.markers.isEmpty); Toggle("Cube",isOn:$cube).disabled(data.rigid.isEmpty); Toggle("Z Axis",isOn:$axis).disabled(data.rigid.isEmpty || !cube) }.toggleStyle(.button).font(.caption)
             Text("Replay overlays · short gaps interpolated, longer gaps hidden").font(.caption2).foregroundStyle(.secondary)
-        }.padding(10).navigationTitle(data.folder.lastPathComponent).navigationBarTitleDisplayMode(.inline)
+        }.padding(10).navigationTitle(LibraryNames.read(data.folder,fallback:data.folder.lastPathComponent)).navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItemGroup(placement:.topBarTrailing) { Button { data.toggleMute() } label: { Image(systemName: data.muted ? "speaker.slash.fill" : "speaker.wave.2.fill") }.disabled(!data.hasAudio).accessibilityLabel(data.hasAudio ? (data.muted ? "Unmute" : "Mute") : "No recorded audio"); ShareLink(item:data.folder,preview:SharePreview(data.folder.lastPathComponent)) { Image(systemName:"square.and.arrow.up") } } }
             .onDisappear { data.player.pause(); try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
     }

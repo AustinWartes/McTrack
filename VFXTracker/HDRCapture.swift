@@ -86,6 +86,9 @@ private final class HDRController: NSObject, ObservableObject, ARSessionDelegate
     @Published var count = 0
     @Published var aligned = false
     @Published var direction = ""
+    @Published var arrow: Double?
+    private var driftActive = false
+    private var lastGuidance = 0.0
     @Published var dots: [HDRDot] = []
     @Published var progress: Double = 0
     @Published var active: Int?
@@ -140,7 +143,7 @@ private final class HDRController: NSObject, ObservableObject, ARSessionDelegate
         do { try d.lockForConfiguration(); if d.isWhiteBalanceModeSupported(.locked) { d.whiteBalanceMode = .locked }; if d.isFocusModeSupported(.locked) { d.focusMode = .locked }; d.unlockForConfiguration() } catch { message = error.localizedDescription; return }
         device = d; baseDuration = max(0.00001,CMTimeGetSeconds(d.exposureDuration)); baseISO = d.iso; baseline = baseDuration*Double(baseISO)
         center = nil
-        let z = f.camera.transform.columns.2; let heading = atan2(Double(-z.x),Double(z.z))
+        let z = f.camera.transform.columns.2; let heading = atan2(Double(-z.x),Double(-z.z))
         targets = []
         for (lat,n) in [(0.0,8),(45.0,4),(-45.0,4),(90.0,1),(-90.0,1)] {
             let b = lat*Double.pi/180
@@ -200,12 +203,30 @@ private final class HDRController: NSObject, ObservableObject, ARSessionDelegate
                 }
             }
             aligned = alignment > 0.985
-            if let center = center {
+            if let i = nearest, !busy, alignment < 0.985 {
+                let local = simd_mul(simd_inverse(pose), SIMD4<Float>(targets[i], 0))
+                var x = Double(local.x), y = Double(-local.y)
+                switch orientation {
+                case .portrait: (x,y) = (-y,x)
+                case .landscapeLeft: (x,y) = (-x,-y)
+                default: break
+                }
+                arrow = abs(x)+abs(y) < 0.001 ? 90 : atan2(y,x)*180/Double.pi+90
+            } else { arrow = nil }
+            if let center = center, f.timestamp-lastGuidance > 0.7 {
+                lastGuidance = f.timestamp
                 let delta = center-position
                 let drift = simd_length(delta)
-                if drift > 0.25 {
+                driftActive = driftActive ? drift > 0.18 : drift > 0.30
+                if driftActive {
                     let local = simd_mul(simd_inverse(pose),SIMD4<Float>(delta,0))
-                    direction = String(format:"Drift %.0f cm • %@ %.0f cm • %@ %.0f cm",drift*100,local.z > 0 ? "back" : "forward",abs(local.z)*100,local.x > 0 ? "right" : "left",abs(local.x)*100)
+                    let right = SIMD3<Float>(pose.columns.0.x,0,pose.columns.0.z)
+                    let horizontal = SIMD3<Float>(forward.x,0,forward.z)
+                    let dx = simd_length(right) > 0.1 ? simd_dot(delta,simd_normalize(right)) : local.x
+                    let dz = simd_length(horizontal) > 0.1 ? simd_dot(delta,simd_normalize(horizontal)) : -local.z
+                    if abs(delta.y) > max(abs(dx),abs(dz)) { direction = delta.y > 0 ? "Raise phone" : "Lower phone" }
+                    else if abs(dx) > abs(dz) { direction = dx > 0 ? "Move right" : "Move left" }
+                    else { direction = dz > 0 ? "Move forwards" : "Move backwards" }
                 } else { direction = "" }
             }
         }
@@ -218,13 +239,6 @@ private final class HDRController: NSObject, ObservableObject, ARSessionDelegate
             if let d = device {
                 baseDuration = max(0.00001, CMTimeGetSeconds(d.exposureDuration)); baseISO = d.iso
                 if count == 0 { baseline = baseDuration * Double(baseISO) }
-            }
-            let image = CIImage(cvPixelBuffer: f.capturedImage)
-            let small = image.transformed(by: CGAffineTransform(scaleX: 0.35, y: 0.35))
-            if let cg = ci.createCGImage(small, from: small.extent) {
-                let orientation = CaptureOrientation.scene?.interfaceOrientation ?? .portrait
-                let rotation: UIImage.Orientation = orientation == .landscapeRight ? .up : (orientation == .landscapeLeft ? .down : .right)
-                frozenPreview = UIImage(cgImage: cg, scale: 1, orientation: rotation)
             }
             busy = true; evIndex = 0; reference = nil; accum = []; weights = []; lastPose = pose; active = i; setExposure(f.timestamp); return
         }
@@ -309,7 +323,7 @@ struct HDRCaptureView: View {
                 GeometryReader { geo in
                     ZStack {
                         HDRPreview(session:model.session)
-                        if let image = model.frozenPreview { Image(uiImage:image).resizable().scaledToFill().frame(width:geo.size.width,height:geo.size.height).clipped().allowsHitTesting(false) }
+                        
                         if model.started && model.count < 18 {
                             ForEach(model.dots) { dot in
                                 ZStack {
@@ -318,23 +332,26 @@ struct HDRCaptureView: View {
                                         HDRPie(fraction:model.progress).fill(coral.opacity(0.9))
                                         Circle().stroke(coral,lineWidth:2)
                                     }
-                                }.frame(width:28,height:28).position(dot.point)
+                                }.frame(width:28,height:28).shadow(color:.black.opacity(0.95),radius:4).shadow(color:.black.opacity(0.8),radius:1).position(dot.point)
                             }
                             Circle().stroke(model.aligned ? coral : .white.opacity(0.85),lineWidth:2).frame(width:76,height:76)
+                            if let angle = model.arrow {
+                                Image(systemName:"arrowtriangle.up.fill").font(.system(size:15,weight:.bold)).foregroundStyle(coral).shadow(color:.black,radius:3).offset(y:-49).rotationEffect(.degrees(angle))
+                            }
                         } else if model.direct && model.sun == nil { Circle().stroke(coral,lineWidth:2).frame(width:76,height:76) }
                         VStack(spacing:12) {
                             HStack { Button(action:close) { Image(systemName:"chevron.left").padding(10).background(.black.opacity(0.5),in:Circle()) }.disabled(model.count == 18 && model.busy); Spacer(); Text("Capture HDRI").font(.headline); Spacer() }.padding()
                             Spacer()
                             VStack(spacing:10) {
                                 Text(model.message).font(.system(.subheadline,design:.rounded,weight:.medium))
-                                if !model.direction.isEmpty && model.count < 18 { Text(model.direction).font(.caption.monospaced()).foregroundStyle(coral) }
+                                if !model.direction.isEmpty && model.count < 18 { Text("For better results, " + model.direction.lowercased()).font(.caption.weight(.semibold)).foregroundStyle(coral) }
                                 if !model.started {
                                     if model.direct && model.sun == nil { Button("Log Sun Direction") { model.logSun() }.buttonStyle(.borderedProminent); Text("Align using the screen. Never look directly at the sun.").font(.caption) }
                                     else { Button("Begin Capture") { model.begin() }.buttonStyle(.borderedProminent) }
                                 } else {
                                     ProgressView(value:Double(model.count),total:18).tint(coral)
                                     Text("\(model.count) / 18 points").font(.caption.monospacedDigit())
-                                    if let url = model.output { ShareLink(item:url) { Label("Export HDRI",systemImage:"square.and.arrow.up") }.buttonStyle(.borderedProminent); ShareLink(item:url.deletingLastPathComponent().appendingPathComponent("hdri.json")) { Text("Export capture metadata") } }
+                                    if model.output != nil { Button("Done") { close() }.buttonStyle(.borderedProminent); Text("Saved to HDRI Library").font(.caption) }
                                     else if model.count == 18 && model.busy { ProgressView(); Text("Keep McTrack open until finished.").font(.caption) }
                                 }
                             }.padding().frame(maxWidth:.infinity).background(.ultraThinMaterial,in:RoundedRectangle(cornerRadius:18)).padding()
@@ -357,11 +374,39 @@ private struct HDRPie: Shape {
 
 struct HDRLibraryView: View {
     let close: () -> Void
+    var embedded = false
+    @State private var rename: URL?
+    @State private var name = ""
+    @State private var revision = 0
+    @State private var error: String?
     private var files: [URL] {
         let root = FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("HDRI")
-        return ((try? FileManager.default.contentsOfDirectory(at:root,includingPropertiesForKeys:nil)) ?? []).map { $0.appendingPathComponent("Environment.hdr") }.filter { FileManager.default.fileExists(atPath:$0.path) }
+        return ((try? FileManager.default.contentsOfDirectory(at:root,includingPropertiesForKeys:nil)) ?? []).map { $0.appendingPathComponent("Environment.hdr") }.filter { FileManager.default.fileExists(atPath:$0.path) }.sorted { $0.path > $1.path }
     }
     var body: some View {
-        NavigationStack { List { if files.isEmpty { Text("No completed HDRIs yet.").foregroundStyle(.secondary) }; ForEach(files,id:\.self) { url in VStack(alignment:.leading) { Text("Environment HDRI"); if let date = (try? url.resourceValues(forKeys:[.creationDateKey]))?.creationDate { Text(date.formatted()).font(.caption).foregroundStyle(.secondary) }; ShareLink(item:url) { Label("Export HDRI",systemImage:"square.and.arrow.up") }; ShareLink(item:url.deletingLastPathComponent().appendingPathComponent("hdri.json")) { Text("Export metadata") } } } }.tint(Color(red:1,green:0.32,blue:0.42)).navigationTitle("HDRI Library").toolbar { ToolbarItem(placement:.cancellationAction) { Button("Done",action:close) } } }
+        NavigationStack {
+            List {
+                if files.isEmpty { Text("No completed HDRIs yet.").foregroundStyle(.secondary) }
+                ForEach(files,id:\.self) { url in
+                    let folder = url.deletingLastPathComponent()
+                    VStack(alignment:.leading,spacing:12) {
+                        HStack {
+                            Text(LibraryNames.read(folder, fallback:"Environment HDRI")).font(.headline)
+                            Spacer()
+                            Button { name = LibraryNames.read(folder,fallback:"Environment HDRI"); rename = folder } label: { Image(systemName:"pencil") }.buttonStyle(.borderless)
+                        }
+                        if let date = (try? url.resourceValues(forKeys:[.creationDateKey]))?.creationDate { Text(date.formatted()).font(.caption).foregroundStyle(.secondary) }
+                        ShareLink(item:url) { Label("Export HDRI",systemImage:"square.and.arrow.up") }.buttonStyle(.borderless)
+                        let metadata = folder.appendingPathComponent("hdri.json")
+                        if FileManager.default.fileExists(atPath:metadata.path) { ShareLink(item:metadata) { Label("Export metadata",systemImage:"doc.text") }.buttonStyle(.borderless) }
+                    }.padding(.vertical,6)
+                }
+            }.id(revision).navigationTitle("HDRI Library").toolbar { if !embedded { ToolbarItem(placement:.topBarTrailing) { Button("Done",action:close) } } }
+            .alert("Rename HDRI",isPresented:Binding(get:{rename != nil},set:{if !$0 {rename = nil}})) {
+                TextField("Name",text:$name)
+                Button("Save") { if let folder = rename { do { try LibraryNames.write(name,to:folder); revision += 1 } catch { self.error = error.localizedDescription } }; rename = nil }
+                Button("Cancel",role:.cancel) { rename = nil }
+            }.alert("Could not rename",isPresented:Binding(get:{error != nil},set:{if !$0 {error = nil}})) { Button("OK") {error = nil} } message: {Text(error ?? "")}
+        }.tint(Color(red:1,green:0.32,blue:0.42))
     }
 }

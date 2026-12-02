@@ -42,8 +42,9 @@ struct HomeView: View {
             HDRCaptureView(close: { hdr = false })
         } else if library {
             VStack(spacing: 0) {
+                HStack { Spacer(); Button("Done") { library = false }.font(.headline) }.padding(.horizontal).padding(.top,8)
                 Picker("Library", selection: $hdrLibrary) { Text("Recordings").tag(false); Text("HDRI Library").tag(true) }.pickerStyle(.segmented).padding()
-                if hdrLibrary { HDRLibraryView(close: { library = false }) } else { RecordingLibrary(store: store, close: { library = false }) }
+                if hdrLibrary { HDRLibraryView(close: { library = false }, embedded: true) } else { RecordingLibrary(store: store, close: { library = false }, embedded: true) }
             }.tint(coral)
         } else {
             ZStack {
