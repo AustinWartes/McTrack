@@ -79,11 +79,24 @@ private enum HDRBake {
     }
 }
 
+private struct HDRDot: Identifiable { let id: Int; let point: CGPoint }
+
 private final class HDRController: NSObject, ObservableObject, ARSessionDelegate {
     @Published var message = "Allow exposure to settle, then begin."
     @Published var count = 0
     @Published var aligned = false
     @Published var direction = ""
+    @Published var dots: [HDRDot] = []
+    @Published var progress: Double = 0
+    @Published var active: Int?
+    var viewport: CGSize = .zero
+    private var completed = Set<Int>()
+    private var candidate: Int?
+    private var processing = false
+    private var generation = 0
+    private var deadline = Double.infinity
+    private var lastUI = 0.0
+    private let worker = DispatchQueue(label: "McTrack.HDR.merge", qos: .userInitiated)
     @Published var sun: SIMD3<Float>?
     @Published var direct = false
     @Published var started = false
@@ -107,7 +120,7 @@ private final class HDRController: NSObject, ObservableObject, ARSessionDelegate
     private let evs: [Double] = [-4,-2,0,2,4]
     override init() { super.init(); session.delegate = self; session.delegateQueue = .main }
     func run() { session.delegate = self; session.delegateQueue = .main; let config = ARWorldTrackingConfiguration(); config.worldAlignment = .gravity; session.run(config, options: [.resetTracking,.removeExistingAnchors]) }
-    func stop() { session.pause(); restore() }
+    func stop() { generation += 1; session.pause(); restore() }
     private func restore() { if let d = device { if (try? d.lockForConfiguration()) != nil { if d.isExposureModeSupported(.continuousAutoExposure) { d.exposureMode = .continuousAutoExposure }; if d.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) { d.whiteBalanceMode = .continuousAutoWhiteBalance }; if d.isFocusModeSupported(.continuousAutoFocus) { d.focusMode = .continuousAutoFocus }; d.unlockForConfiguration() } }; device = nil }
     func logSun() { if let f = session.currentFrame { let z = f.camera.transform.columns.2; sun = -SIMD3(z.x,z.y,z.z); message = "Sun direction saved (intensity not measured)." } }
     func begin() {
@@ -115,55 +128,120 @@ private final class HDRController: NSObject, ObservableObject, ARSessionDelegate
         guard !direct || sun != nil else { message = "Log the sun direction first."; return }
         do { try d.lockForConfiguration(); if d.isWhiteBalanceModeSupported(.locked) { d.whiteBalanceMode = .locked }; if d.isFocusModeSupported(.locked) { d.focusMode = .locked }; d.unlockForConfiguration() } catch { message = error.localizedDescription; return }
         device = d; baseDuration = max(0.00001,CMTimeGetSeconds(d.exposureDuration)); baseISO = d.iso; baseline = baseDuration*Double(baseISO)
-        let p = f.camera.transform.columns.3; center = SIMD3(p.x,p.y,p.z)
+        center = nil
         let z = f.camera.transform.columns.2; let heading = atan2(Double(-z.x),Double(z.z))
         targets = []
         for (lat,n) in [(0.0,8),(45.0,4),(-45.0,4),(90.0,1),(-90.0,1)] {
             let b = lat*Double.pi/180
             for i in 0..<n { let a = heading+Double(i)*2*Double.pi/Double(n); targets.append(SIMD3(Float(cos(b)*sin(a)),Float(sin(b)),Float(-cos(b)*cos(a)))) }
         }
-        started = true; message = "Aim toward the target and hold still."
+        started = true; message = "Aim at any white dot and hold still."
     }
     private func setExposure(_ timestamp: Double) {
         guard let d = device else { return }
         let requested = baseline*pow(2,evs[evIndex]); let format = d.activeFormat
         let duration = min(CMTimeGetSeconds(format.maxExposureDuration),max(CMTimeGetSeconds(format.minExposureDuration),requested/Double(baseISO)))
         let iso = min(format.maxISO,max(format.minISO,Float(requested/duration)))
-        do { try d.lockForConfiguration(); readyAt = .infinity; d.setExposureModeCustom(duration: CMTime(seconds: duration,preferredTimescale: 1000000000),iso: iso) { [weak self] _ in DispatchQueue.main.async { self?.readyAt = (self?.session.currentFrame?.timestamp ?? timestamp)+max(0.20,duration*2) } }; d.unlockForConfiguration() } catch { busy = false; message = error.localizedDescription }
+        generation += 1
+        let token = generation
+        deadline = timestamp + max(4, duration * 4)
+        do {
+            try d.lockForConfiguration()
+            readyAt = .infinity
+            d.setExposureModeCustom(duration: CMTime(seconds: duration, preferredTimescale: 1000000000), iso: iso) { [weak self] _ in
+                DispatchQueue.main.async {
+                    guard let self = self, self.generation == token else { return }
+                    self.readyAt = (self.session.currentFrame?.timestamp ?? timestamp) + max(0.20, duration * 2)
+                }
+            }
+            d.unlockForConfiguration()
+        } catch { retry(error.localizedDescription) }
+    }
+    private func retry(_ text: String) {
+        generation += 1; busy = false; processing = false; stableSince = nil
+        active = nil; candidate = nil; progress = 0; message = text
     }
     func session(_ session: ARSession, didUpdate f: ARFrame) {
         guard started, count < targets.count, output == nil else { return }
         let pose = f.camera.transform, z = pose.columns.2, p = pose.columns.3
-        let forward = -SIMD3(z.x,z.y,z.z), target = targets[count]
-        let local = simd_mul(simd_inverse(pose),SIMD4(target,0))
-        let drift = simd_length(SIMD3(p.x,p.y,p.z)-(center ?? .zero))
-        aligned = simd_dot(forward,target) > 0.995 && drift < 0.12
-        direction = drift >= 0.12 ? "Return to capture position" : String(format: "Aim: %+.0f° horizontal, %+.0f° vertical",atan2(Double(local.x),Double(-local.z))*180/Double.pi,atan2(Double(local.y),Double(-local.z))*180/Double.pi)
-        if !busy {
-            guard aligned, case .normal = f.camera.trackingState else { stableSince = nil; return }
-            if stableSince == nil { stableSince = f.timestamp }
-            guard f.timestamp-(stableSince ?? f.timestamp)>0.45 else { return }
-            busy = true; evIndex = 0; reference = nil; accum = []; weights = []; lastPose = pose; setExposure(f.timestamp); return
+        let position = SIMD3<Float>(p.x,p.y,p.z)
+        let forward = -SIMD3<Float>(z.x,z.y,z.z)
+        let remaining = targets.indices.filter { !completed.contains($0) }
+        let nearest = remaining.max { simd_dot(forward,targets[$0]) < simd_dot(forward,targets[$1]) }
+        let selected = busy ? active : nearest
+        let alignment: Float = selected.map { simd_dot(forward,targets[$0]) } ?? -1
+        if f.timestamp - lastUI > 0.05 {
+            lastUI = f.timestamp
+            let orientation = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first?.interfaceOrientation ?? .portrait
+            if viewport.width > 0 && viewport.height > 0 {
+                dots = remaining.compactMap { i in
+                    guard simd_dot(forward,targets[i]) > 0 else { return nil }
+                    let world = position + targets[i] * 10
+                    let point = f.camera.projectPoint(world, orientation: orientation, viewportSize: viewport)
+                    guard point.x.isFinite, point.y.isFinite, point.x >= 0, point.y >= 0, point.x <= viewport.width, point.y <= viewport.height else { return nil }
+                    return HDRDot(id:i,point:point)
+                }
+            }
+            aligned = alignment > 0.985
+            if let center = center {
+                let delta = center-position
+                let drift = simd_length(delta)
+                if drift > 0.25 {
+                    let local = simd_mul(simd_inverse(pose),SIMD4<Float>(delta,0))
+                    direction = String(format:"Drift %.0f cm • %@ %.0f cm • %@ %.0f cm",drift*100,local.z > 0 ? "back" : "forward",abs(local.z)*100,local.x > 0 ? "right" : "left",abs(local.x)*100)
+                } else { direction = "" }
+            }
         }
+        if processing { return }
+        if !busy {
+            guard let i = nearest, alignment > 0.985, case .normal = f.camera.trackingState else { stableSince = nil; candidate = nil; active = nil; progress = 0; return }
+            if candidate != i { candidate = i; stableSince = f.timestamp; active = i; progress = 0 }
+            guard f.timestamp-(stableSince ?? f.timestamp) > 0.30 else { return }
+            busy = true; evIndex = 0; reference = nil; accum = []; weights = []; lastPose = pose; active = i; setExposure(f.timestamp); return
+        }
+        if f.timestamp > deadline { retry("Exposure timed out. Aim again to retry."); return }
         guard f.timestamp >= readyAt else { return }
-        if !aligned || simd_dot(forward,-SIMD3(lastPose!.columns.2.x,lastPose!.columns.2.y,lastPose!.columns.2.z)) < 0.999 { busy = false; stableSince = nil; message = "Movement detected; retrying point."; return }
-        guard let d = device else { return }
-        let image = CIImage(cvPixelBuffer: f.capturedImage)
-        let scale = min(1,960/image.extent.width)
-        let resized = image.transformed(by: CGAffineTransform(scaleX: scale,y: scale))
-        let w = Int(resized.extent.width), h = Int(resized.extent.height)
-        var bytes = [UInt8](repeating: 0,count: w*h*4)
-        bytes.withUnsafeMutableBytes { ptr in if let address = ptr.baseAddress { ci.render(resized,toBitmap: address,rowBytes: w*4,bounds: CGRect(x:0,y:0,width:CGFloat(w),height:CGFloat(h)),format: .RGBA8,colorSpace: CGColorSpace(name: CGColorSpace.sRGB)) } }
-        if reference == nil { var k = f.camera.intrinsics; k.columns.0.x *= Float(scale); k.columns.1.y *= Float(scale); k.columns.2.x *= Float(scale); k.columns.2.y *= Float(scale); reference = HDRShot(pose:pose,k:k,w:w,h:h,rgb:[]); accum = [Float](repeating:0,count:w*h*3); weights = accum }
-        guard let ref = reference, ref.w == w, ref.h == h else { busy = false; stableSince = nil; return }
+        guard let last = lastPose, alignment > 0.966, simd_dot(forward,-SIMD3<Float>(last.columns.2.x,last.columns.2.y,last.columns.2.z)) > 0.996 else { retry("Hold steady while exposures are captured."); return }
+        guard let d = device else { retry("Camera unavailable."); return }
+        let buffer = f.capturedImage
+        let k0 = f.camera.intrinsics
         let ratio = Float(max(1e-9,CMTimeGetSeconds(d.exposureDuration)*Double(d.iso)/baseline))
-        for i in 0..<w*h { for c in 0..<3 { let v = Float(bytes[i*4+c])/255; let linear = v <= 0.04045 ? v/12.92 : pow((v+0.055)/1.055,2.4); let weight = max(0.00001,1-abs(2*v-1)); accum[i*3+c] += linear/ratio*weight; weights[i*3+c] += weight } }
-        evIndex += 1; message = "Point \(count+1): exposure \(evIndex)/5"
-        if evIndex < evs.count { setExposure(f.timestamp); return }
-        for i in accum.indices { accum[i] /= max(weights[i],0.00001) }
-        shots.append(HDRShot(pose:ref.pose,k:ref.k,w:w,h:h,rgb:accum)); count += 1; busy = false; stableSince = nil; message = "Point captured. Move to next target."
-        UIImpactFeedbackGenerator(style:.light).impactOccurred()
-        if count == targets.count { bake() }
+        let token = generation, oldRef = reference, oldAccum = accum, oldWeights = weights
+        let finalExposure = evIndex == evs.count-1
+        let context = ci
+        processing = true
+        worker.async { [weak self] in
+            let image = CIImage(cvPixelBuffer:buffer)
+            let scale = min(CGFloat(1),960/image.extent.width)
+            let resized = image.transformed(by:CGAffineTransform(scaleX:scale,y:scale))
+            let w = Int(resized.extent.width), h = Int(resized.extent.height)
+            var bytes = [UInt8](repeating:0,count:w*h*4)
+            bytes.withUnsafeMutableBytes { ptr in if let address = ptr.baseAddress { context.render(resized,toBitmap:address,rowBytes:w*4,bounds:CGRect(x:0,y:0,width:CGFloat(w),height:CGFloat(h)),format:.RGBA8,colorSpace:CGColorSpace(name:CGColorSpace.sRGB)) } }
+            var k = k0; k.columns.0.x *= Float(scale); k.columns.1.y *= Float(scale); k.columns.2.x *= Float(scale); k.columns.2.y *= Float(scale)
+            let ref = oldRef ?? HDRShot(pose:pose,k:k,w:w,h:h,rgb:[])
+            guard ref.w == w, ref.h == h else { DispatchQueue.main.async { if self?.generation == token { self?.retry("Image size changed. Retry point.") } }; return }
+            var a = oldRef == nil ? [Float](repeating:0,count:w*h*3) : oldAccum
+            var weights = oldRef == nil ? a : oldWeights
+            let lut: [Float] = (0...255).map { n in let v = Float(n)/255; return v <= 0.04045 ? v/12.92 : pow((v+0.055)/1.055,2.4) }
+            for i in 0..<w*h { for c in 0..<3 { let n = Int(bytes[i*4+c]); let v = Float(n)/255; let weight = max(Float(0.00001),1-abs(2*v-1)); a[i*3+c] += lut[n]/ratio*weight; weights[i*3+c] += weight } }
+            if finalExposure { for i in a.indices { a[i] /= max(weights[i],0.00001) } }
+            DispatchQueue.main.async {
+                guard let self = self, self.generation == token else { return }
+                self.processing = false; self.reference = ref; self.accum = a; self.weights = weights
+                self.evIndex += 1; self.progress = Double(self.evIndex)/5
+                self.message = "Exposure \(self.evIndex) / 5"
+                if !finalExposure { self.setExposure(self.session.currentFrame?.timestamp ?? 0); return }
+                guard let id = self.active else { self.retry("Retry point."); return }
+                if self.center == nil { let p = ref.pose.columns.3; self.center = SIMD3<Float>(p.x,p.y,p.z) }
+                self.shots.append(HDRShot(pose:ref.pose,k:ref.k,w:w,h:h,rgb:a))
+                self.completed.insert(id); self.dots.removeAll { $0.id == id }; self.count += 1
+                self.busy = false; self.stableSince = nil; self.active = nil; self.candidate = nil; self.progress = 0
+                self.accum = []; self.weights = []; self.reference = nil
+                self.message = "Point captured. Aim at another dot."
+                UIImpactFeedbackGenerator(style:.light).impactOccurred()
+                if self.count == self.targets.count { self.bake() }
+            }
+        }
     }
     private func bake() {
         stop(); busy = true; message = "Building 4K HDR panorama…"; let captured = shots; let sunDirection = sun
@@ -179,13 +257,70 @@ private struct HDRPreview: UIViewRepresentable {
 }
 struct HDRCaptureView: View {
     @StateObject private var model = HDRController()
+    @State private var selected = false
     let close: () -> Void
+    private let coral = Color(red:1,green:0.32,blue:0.42)
+    private func choice(_ title: String, _ subtitle: String, _ symbol: String, _ direct: Bool) -> some View {
+        Button { model.direct = direct; selected = true } label: {
+            VStack(spacing:16) { Image(systemName:symbol).font(.system(size:58,weight:.light)).foregroundStyle(coral); Text(title).font(.system(.title2,design:.rounded,weight:.semibold)); Text(subtitle).font(.subheadline).foregroundStyle(.white.opacity(0.65)) }
+                .frame(maxWidth:.infinity,maxHeight:.infinity).padding().background(.white.opacity(0.06),in:RoundedRectangle(cornerRadius:24)).overlay(RoundedRectangle(cornerRadius:24).stroke(coral.opacity(0.45)))
+        }.buttonStyle(.plain)
+    }
     var body: some View {
-        ZStack { HDRPreview(session:model.session).ignoresSafeArea(); VStack(spacing:12) {
-            HStack { Button(action:close) { Image(systemName:"chevron.left") }.disabled(model.count == 18 && model.busy); Spacer(); Text("Capture HDRI").font(.headline); Spacer() }.padding()
-            Spacer(); if model.started && model.output == nil { Image(systemName:"scope").font(.system(size:48)).foregroundStyle(model.aligned ? Color.green : Color.pink); Text(model.direction).font(.caption.monospaced()).padding(8).background(.black.opacity(0.65),in:Capsule()) }; Spacer()
-            VStack(spacing:10) { Text(model.message).font(.subheadline); if !model.started { Toggle("Direct sunlight",isOn:$model.direct); if model.direct { Button("Log sun direction (screen only)") { model.logSun() } }; Button("Begin 18-point capture") { model.begin() }.buttonStyle(.borderedProminent) } else { ProgressView(value:Double(model.count),total:18); Text("\(model.count) / 18 points"); if let url = model.output { ShareLink(item:url) { Label("Export HDRI",systemImage:"square.and.arrow.up") }.buttonStyle(.borderedProminent); ShareLink(item:url.deletingLastPathComponent().appendingPathComponent("hdri.json")) { Text("Export capture metadata") } } else if model.count == 18 { ProgressView(); Text("Keep McTrack open until finished.").font(.caption) } } }.padding().background(.ultraThinMaterial,in:RoundedRectangle(cornerRadius:18)).padding()
-        } }.onAppear { model.run(); UIApplication.shared.isIdleTimerDisabled = true }.onDisappear { model.stop(); UIApplication.shared.isIdleTimerDisabled = false }
+        Group {
+            if !selected {
+                VStack(spacing:16) {
+                    HStack { Button(action:close) { Image(systemName:"chevron.left") }; Spacer(); Text("Capture HDRI").font(.headline); Spacer() }
+                    Text("Choose your lighting environment").font(.system(.title3,design:.rounded,weight:.semibold)).padding(.vertical,12)
+                    choice("Direct sunlight","Visible sun or direct sun rays","sun.max",true)
+                    choice("Indirect / artificial","Shade, overcast or indoor lights","cloud.sun",false)
+                }.padding(20).frame(maxWidth:.infinity,maxHeight:.infinity).background(Color(red:0.07,green:0.075,blue:0.09))
+            } else {
+                GeometryReader { geo in
+                    ZStack {
+                        HDRPreview(session:model.session)
+                        if model.started && model.count < 18 {
+                            ForEach(model.dots) { dot in
+                                ZStack {
+                                    Circle().fill(.white.opacity(model.active == dot.id ? 0.22 : 0.95))
+                                    if model.active == dot.id {
+                                        HDRPie(fraction:model.progress).fill(coral.opacity(0.9))
+                                        Circle().stroke(coral,lineWidth:2)
+                                    }
+                                }.frame(width:28,height:28).position(dot.point)
+                            }
+                            Circle().stroke(model.aligned ? coral : .white.opacity(0.85),lineWidth:2).frame(width:76,height:76)
+                        } else if model.direct && model.sun == nil { Circle().stroke(coral,lineWidth:2).frame(width:76,height:76) }
+                        VStack(spacing:12) {
+                            HStack { Button(action:close) { Image(systemName:"chevron.left").padding(10).background(.black.opacity(0.5),in:Circle()) }.disabled(model.count == 18 && model.busy); Spacer(); Text("Capture HDRI").font(.headline); Spacer() }.padding()
+                            Spacer()
+                            VStack(spacing:10) {
+                                Text(model.message).font(.system(.subheadline,design:.rounded,weight:.medium))
+                                if !model.direction.isEmpty && model.count < 18 { Text(model.direction).font(.caption.monospaced()).foregroundStyle(coral) }
+                                if !model.started {
+                                    if model.direct && model.sun == nil { Button("Log Sun Direction") { model.logSun() }.buttonStyle(.borderedProminent); Text("Align using the screen. Never look directly at the sun.").font(.caption) }
+                                    else { Button("Begin Capture") { model.begin() }.buttonStyle(.borderedProminent) }
+                                } else {
+                                    ProgressView(value:Double(model.count),total:18).tint(coral)
+                                    Text("\(model.count) / 18 points").font(.caption.monospacedDigit())
+                                    if let url = model.output { ShareLink(item:url) { Label("Export HDRI",systemImage:"square.and.arrow.up") }.buttonStyle(.borderedProminent); ShareLink(item:url.deletingLastPathComponent().appendingPathComponent("hdri.json")) { Text("Export capture metadata") } }
+                                    else if model.count == 18 && model.busy { ProgressView(); Text("Keep McTrack open until finished.").font(.caption) }
+                                }
+                            }.padding().frame(maxWidth:.infinity).background(.ultraThinMaterial,in:RoundedRectangle(cornerRadius:18)).padding()
+                        }
+                    }.onAppear { model.viewport = geo.size; model.run(); UIApplication.shared.isIdleTimerDisabled = true }.onChange(of:geo.size) { size in model.viewport = size }.onDisappear { model.stop(); UIApplication.shared.isIdleTimerDisabled = false }
+                }
+            }
+        }.foregroundStyle(.white).tint(coral).preferredColorScheme(.dark)
+    }
+}
+private struct HDRPie: Shape {
+    var fraction: Double
+    func path(in rect: CGRect) -> Path {
+        let center = CGPoint(x:rect.midX,y:rect.midY)
+        var p = Path(); p.move(to:center)
+        p.addArc(center:center,radius:min(rect.width,rect.height)/2,startAngle:.degrees(-90),endAngle:.degrees(-90+360*fraction),clockwise:false)
+        p.closeSubpath(); return p
     }
 }
 
@@ -196,6 +331,6 @@ struct HDRLibraryView: View {
         return ((try? FileManager.default.contentsOfDirectory(at:root,includingPropertiesForKeys:nil)) ?? []).map { $0.appendingPathComponent("Environment.hdr") }.filter { FileManager.default.fileExists(atPath:$0.path) }
     }
     var body: some View {
-        NavigationStack { List { if files.isEmpty { Text("No completed HDRIs yet.").foregroundStyle(.secondary) }; ForEach(files,id:\.self) { url in VStack(alignment:.leading) { Text("Environment HDRI"); if let date = (try? url.resourceValues(forKeys:[.creationDateKey]))?.creationDate { Text(date.formatted()).font(.caption).foregroundStyle(.secondary) }; ShareLink(item:url) { Label("Export HDRI",systemImage:"square.and.arrow.up") }; ShareLink(item:url.deletingLastPathComponent().appendingPathComponent("hdri.json")) { Text("Export metadata") } } } }.navigationTitle("HDRI Library").toolbar { ToolbarItem(placement:.cancellationAction) { Button("Done",action:close) } } }
+        NavigationStack { List { if files.isEmpty { Text("No completed HDRIs yet.").foregroundStyle(.secondary) }; ForEach(files,id:\.self) { url in VStack(alignment:.leading) { Text("Environment HDRI"); if let date = (try? url.resourceValues(forKeys:[.creationDateKey]))?.creationDate { Text(date.formatted()).font(.caption).foregroundStyle(.secondary) }; ShareLink(item:url) { Label("Export HDRI",systemImage:"square.and.arrow.up") }; ShareLink(item:url.deletingLastPathComponent().appendingPathComponent("hdri.json")) { Text("Export metadata") } } } }.tint(Color(red:1,green:0.32,blue:0.42)).navigationTitle("HDRI Library").toolbar { ToolbarItem(placement:.cancellationAction) { Button("Done",action:close) } } }
     }
 }
