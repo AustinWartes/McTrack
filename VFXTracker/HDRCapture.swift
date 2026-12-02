@@ -96,7 +96,9 @@ private final class HDRController: NSObject, ObservableObject, ARSessionDelegate
     private var generation = 0
     private var deadline = Double.infinity
     private var lastUI = 0.0
-    private let worker = DispatchQueue(label: "McTrack.HDR.merge", qos: .userInitiated)
+    private var recoveryUntil = 0.0
+    @Published var frozenPreview: UIImage?
+        private let worker = DispatchQueue(label: "McTrack.HDR.merge", qos: .userInitiated)
     @Published var sun: SIMD3<Float>?
     @Published var direct = false
     @Published var started = false
@@ -117,10 +119,19 @@ private final class HDRController: NSObject, ObservableObject, ARSessionDelegate
     private var accum: [Float] = [], weights: [Float] = []
     private var reference: HDRShot?
     private var stableSince: Double?
-    private let evs: [Double] = [-4,-2,0,2,4]
+    private let evs: [Double] = [0,-2,-4,2,4]
     override init() { super.init(); session.delegate = self; session.delegateQueue = .main }
     func run() { session.delegate = self; session.delegateQueue = .main; let config = ARWorldTrackingConfiguration(); config.worldAlignment = .gravity; session.run(config, options: [.resetTracking,.removeExistingAnchors]) }
-    func stop() { generation += 1; session.pause(); restore() }
+    func stop() { generation += 1; frozenPreview = nil; restore(); session.pause() }
+    private func recoverExposure() {
+        generation += 1
+        readyAt = .infinity
+        recoveryUntil = (session.currentFrame?.timestamp ?? 0) + 0.65
+        if let d = device {
+            do { try d.lockForConfiguration(); defer { d.unlockForConfiguration() }; if d.isExposureModeSupported(.continuousAutoExposure) { d.exposureMode = .continuousAutoExposure } } catch { message = "Exposure reset failed: \(error.localizedDescription)" }
+        }
+        frozenPreview = nil
+    }
     private func restore() { if let d = device { if (try? d.lockForConfiguration()) != nil { if d.isExposureModeSupported(.continuousAutoExposure) { d.exposureMode = .continuousAutoExposure }; if d.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) { d.whiteBalanceMode = .continuousAutoWhiteBalance }; if d.isFocusModeSupported(.continuousAutoFocus) { d.focusMode = .continuousAutoFocus }; d.unlockForConfiguration() } }; device = nil }
     func logSun() { if let f = session.currentFrame { let z = f.camera.transform.columns.2; sun = -SIMD3(z.x,z.y,z.z); message = "Sun direction saved (intensity not measured)." } }
     func begin() {
@@ -139,12 +150,17 @@ private final class HDRController: NSObject, ObservableObject, ARSessionDelegate
     }
     private func setExposure(_ timestamp: Double) {
         guard let d = device else { return }
-        let requested = baseline*pow(2,evs[evIndex]); let format = d.activeFormat
-        let duration = min(CMTimeGetSeconds(format.maxExposureDuration),max(CMTimeGetSeconds(format.minExposureDuration),requested/Double(baseISO)))
+        let requested = baseDuration * Double(baseISO) * pow(2,evs[evIndex]); let format = d.activeFormat
+        let maximum = min(CMTimeGetSeconds(format.maxExposureDuration), 1.0 / 30.0)
+        let duration = max(CMTimeGetSeconds(format.minExposureDuration), min(maximum, requested / Double(baseISO)))
         let iso = min(format.maxISO,max(format.minISO,Float(requested/duration)))
         generation += 1
         let token = generation
-        deadline = timestamp + max(4, duration * 4)
+        deadline = timestamp + 5
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
+            guard let self = self, self.generation == token, self.busy else { return }
+            self.retry("Exposure stalled. Aim again to retry.")
+        }
         do {
             try d.lockForConfiguration()
             readyAt = .infinity
@@ -158,7 +174,8 @@ private final class HDRController: NSObject, ObservableObject, ARSessionDelegate
         } catch { retry(error.localizedDescription) }
     }
     private func retry(_ text: String) {
-        generation += 1; busy = false; processing = false; stableSince = nil
+        recoverExposure(); busy = false; processing = false; stableSince = nil
+        accum = []; weights = []; reference = nil
         active = nil; candidate = nil; progress = 0; message = text
     }
     func session(_ session: ARSession, didUpdate f: ARFrame) {
@@ -194,9 +211,21 @@ private final class HDRController: NSObject, ObservableObject, ARSessionDelegate
         }
         if processing { return }
         if !busy {
+            guard f.timestamp >= recoveryUntil else { return }
             guard let i = nearest, alignment > 0.985, case .normal = f.camera.trackingState else { stableSince = nil; candidate = nil; active = nil; progress = 0; return }
             if candidate != i { candidate = i; stableSince = f.timestamp; active = i; progress = 0 }
             guard f.timestamp-(stableSince ?? f.timestamp) > 0.30 else { return }
+            if let d = device {
+                baseDuration = max(0.00001, CMTimeGetSeconds(d.exposureDuration)); baseISO = d.iso
+                if count == 0 { baseline = baseDuration * Double(baseISO) }
+            }
+            let image = CIImage(cvPixelBuffer: f.capturedImage)
+            let small = image.transformed(by: CGAffineTransform(scaleX: 0.35, y: 0.35))
+            if let cg = ci.createCGImage(small, from: small.extent) {
+                let orientation = CaptureOrientation.scene?.interfaceOrientation ?? .portrait
+                let rotation: UIImage.Orientation = orientation == .landscapeRight ? .up : (orientation == .landscapeLeft ? .down : .right)
+                frozenPreview = UIImage(cgImage: cg, scale: 1, orientation: rotation)
+            }
             busy = true; evIndex = 0; reference = nil; accum = []; weights = []; lastPose = pose; active = i; setExposure(f.timestamp); return
         }
         if f.timestamp > deadline { retry("Exposure timed out. Aim again to retry."); return }
@@ -234,6 +263,7 @@ private final class HDRController: NSObject, ObservableObject, ARSessionDelegate
                 guard let id = self.active else { self.retry("Retry point."); return }
                 if self.center == nil { let p = ref.pose.columns.3; self.center = SIMD3<Float>(p.x,p.y,p.z) }
                 self.shots.append(HDRShot(pose:ref.pose,k:ref.k,w:w,h:h,rgb:a))
+                self.recoverExposure()
                 self.completed.insert(id); self.dots.removeAll { $0.id == id }; self.count += 1
                 self.busy = false; self.stableSince = nil; self.active = nil; self.candidate = nil; self.progress = 0
                 self.accum = []; self.weights = []; self.reference = nil
@@ -279,6 +309,7 @@ struct HDRCaptureView: View {
                 GeometryReader { geo in
                     ZStack {
                         HDRPreview(session:model.session)
+                        if let image = model.frozenPreview { Image(uiImage:image).resizable().scaledToFill().frame(width:geo.size.width,height:geo.size.height).clipped().allowsHitTesting(false) }
                         if model.started && model.count < 18 {
                             ForEach(model.dots) { dot in
                                 ZStack {

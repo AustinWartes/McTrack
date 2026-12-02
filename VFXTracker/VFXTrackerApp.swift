@@ -38,12 +38,13 @@ struct HomeView: View {
     var body: some View {
         if shooting {
             ContentView(store: store, onHome: { shooting = false })
-        } else if hdrLibrary {
-            HDRLibraryView(close: { hdrLibrary = false })
         } else if hdr {
             HDRCaptureView(close: { hdr = false })
         } else if library {
-            RecordingLibrary(store: store, close: { library = false })
+            VStack(spacing: 0) {
+                Picker("Library", selection: $hdrLibrary) { Text("Recordings").tag(false); Text("HDRI Library").tag(true) }.pickerStyle(.segmented).padding()
+                if hdrLibrary { HDRLibraryView(close: { library = false }) } else { RecordingLibrary(store: store, close: { library = false }) }
+            }.tint(coral)
         } else {
             ZStack {
                 Color(red: 0.045, green: 0.05, blue: 0.065).ignoresSafeArea()
@@ -54,8 +55,7 @@ struct HomeView: View {
                     VStack(spacing: 12) {
                         Button { shooting = true } label: { Label("Start Shooting", systemImage: "viewfinder").frame(maxWidth: .infinity).padding(16).background(coral, in: RoundedRectangle(cornerRadius: 16)).foregroundStyle(.white).shadow(color: coral.opacity(0.35), radius: 12) }
                         Button { hdr = true } label: { Label("Capture HDRI", systemImage: "globe").frame(maxWidth: .infinity).padding(16).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16)).overlay(RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.2))).foregroundStyle(.white) }
-                        Button { hdrLibrary = true } label: { Label("HDRI Library", systemImage: "photo.on.rectangle").frame(maxWidth: .infinity).padding(12).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16)).foregroundStyle(.white) }
-                        Button { store.refreshTakes(); library = true } label: { Label("Recordings", systemImage: "folder").frame(maxWidth: .infinity).padding(16).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16)).overlay(RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.2))).foregroundStyle(.white) }
+                        Button { store.refreshTakes(); library = true } label: { Label("Recordings & HDRI Library", systemImage: "folder").frame(maxWidth: .infinity).padding(16).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16)).overlay(RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.2))).foregroundStyle(.white) }
                     }.font(.system(size: 17, weight: .semibold)).frame(maxWidth: 340)
                 }.padding(24)
             }
