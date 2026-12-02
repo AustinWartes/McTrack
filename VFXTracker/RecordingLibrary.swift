@@ -18,37 +18,113 @@ struct RecordingLibrary: View {
     @ObservedObject var store: TrackingStore
     var close: () -> Void
     var embedded = false
+    var body: some View { CaptureLibrary(store:store, close:close, showTabs:false) }
+}
+
+struct CaptureLibrary: View {
+    @ObservedObject var store: TrackingStore
+    let close: () -> Void
+    var showTabs = true
+    @State private var hdr = false
+    @State private var playback: URL?
+    @State private var export: URL?
     @State private var rename: URL?
     @State private var name = ""
-    @State private var revision = 0
     @State private var selecting = false
     @State private var selection = Set<URL>()
     @State private var confirmDelete = false
     @State private var error: String?
+    @State private var revision = 0
+    private let coral = Color(red:1,green:0.32,blue:0.42)
+    private let charcoal = Color(red:0.075,green:0.08,blue:0.095)
+    private var folders: [URL] {
+        if !hdr { return store.takes }
+        let root = FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("HDRI")
+        return ((try? FileManager.default.contentsOfDirectory(at:root,includingPropertiesForKeys:nil)) ?? []).filter { FileManager.default.fileExists(atPath:$0.appendingPathComponent("Environment.hdr").path) }.sorted { $0.path > $1.path }
+    }
+    private func title(_ folder: URL) -> String { LibraryNames.read(folder,fallback:hdr ? "Environment HDRI" : folder.lastPathComponent) }
+    private func toggle(_ folder: URL) { if selection.contains(folder) { selection.remove(folder) } else { selection.insert(folder) } }
     var body: some View {
         NavigationStack {
-            List(store.takes, id: \.path) { folder in
-                HStack {
-                    if selecting {
-                        Button { if selection.contains(folder) { selection.remove(folder) } else { selection.insert(folder) } } label: { Label(LibraryNames.read(folder,fallback:folder.lastPathComponent),systemImage:selection.contains(folder) ? "checkmark.circle.fill" : "circle") }.buttonStyle(.plain)
-                    } else {
-                        NavigationLink { TakePlayback(folder: folder) } label: { Label(LibraryNames.read(folder,fallback:folder.lastPathComponent),systemImage:"film") }
-                        Button { name = LibraryNames.read(folder,fallback:folder.lastPathComponent); rename = folder } label: { Image(systemName:"pencil") }.buttonStyle(.borderless)
+            if let folder = playback {
+                TakePlayback(folder:folder)
+                    .toolbar(.visible,for:.navigationBar)
+                    .toolbar {
+                        ToolbarItem(placement:.topBarLeading) { Button { playback = nil; revision += 1 } label: { Image(systemName:"chevron.left") } }
+                        ToolbarItem(placement:.topBarTrailing) { Button("Done",action:close) }
                     }
-                }
-            }.id(revision)
-            .alert("Rename recording",isPresented:Binding(get:{rename != nil},set:{if !$0 {rename = nil}})) {
-                TextField("Name",text:$name)
-                Button("Save") { if let folder = rename { do { try LibraryNames.write(name,to:folder); revision += 1 } catch { self.error = error.localizedDescription } }; rename = nil }
-                Button("Cancel",role:.cancel) { rename = nil }
-            }.alert("Could not rename",isPresented:Binding(get:{error != nil},set:{if !$0 {error = nil}})) { Button("OK") {error = nil} } message: {Text(error ?? "")}
-             .safeAreaInset(edge:.bottom) { HStack { Button(selecting ? "Cancel" : "Select") { selecting.toggle(); selection.removeAll() }; Spacer(); if selecting { Button("Select all") { selection = Set(store.takes) }; Button("Delete (\(selection.count))",role:.destructive) { confirmDelete = true }.disabled(selection.isEmpty) } }.padding().background(.ultraThinMaterial) }
-            .confirmationDialog("Permanently delete selected recordings?",isPresented:$confirmDelete,titleVisibility:.visible) { Button("Delete",role:.destructive) { for folder in selection { do { try FileManager.default.removeItem(at:folder) } catch { self.error = error.localizedDescription } }; selection.removeAll(); selecting = false; store.refreshTakes() } }
-            .navigationTitle("Recordings")
-            .toolbar { if !embedded { ToolbarItem(placement: .topBarTrailing) { Button("Done", action: close) } } }
-            .overlay { if store.takes.isEmpty { ContentUnavailableView("No recordings", systemImage: "film", description: Text("Start shooting to create a recording.")) } }
-            .onAppear { store.refreshTakes() }
+            } else {
+                VStack(spacing:0) {
+                    if showTabs {
+                        Picker("Library",selection:$hdr) { Text("Recordings").tag(false); Text("HDRI Library").tag(true) }.pickerStyle(.segmented).padding(.horizontal,20).padding(.top,12)
+                            .onChange(of:hdr) { _ in selecting = false; selection.removeAll() }
+                    } else { Text("Recordings").font(.headline).padding(.top,12) }
+                    HStack {
+                        Button(selecting ? "Cancel" : "Select") { selecting.toggle(); selection.removeAll() }.disabled(folders.isEmpty && !selecting)
+                        Spacer()
+                        Button("Done",action:close).fontWeight(.semibold)
+                    }.padding(.horizontal,20).padding(.vertical,14)
+                    Divider().padding(.horizontal,20)
+                    ScrollView {
+                        LazyVStack(spacing:0) {
+                            if folders.isEmpty { Text(hdr ? "No completed HDRIs yet." : "No recordings yet.").foregroundStyle(.secondary).padding(30) }
+                            ForEach(folders,id:\.self) { folder in
+                                row(folder)
+                                Divider().overlay(Color.white.opacity(0.06))
+                            }
+                        }.padding(.horizontal,20).id(revision)
+                    }
+                    if selecting {
+                        Divider()
+                        HStack {
+                            Button("Select all") { selection = Set(folders) }
+                            Spacer()
+                            Button(role:.destructive) { confirmDelete = true } label: { Label("Delete (\(selection.count))",systemImage:"trash") }.disabled(selection.isEmpty)
+                        }.padding(20)
+                    }
+                }.frame(maxWidth:.infinity,maxHeight:.infinity).background(charcoal).toolbar(.hidden,for:.navigationBar)
+            }
+        }.background(charcoal).tint(coral)
+        .onAppear { store.refreshTakes() }
+        .sheet(isPresented:Binding(get:{export != nil},set:{if !$0 {export = nil}})) { if let folder = export { TakeExportView(folder:folder) } }
+        .alert("Rename capture",isPresented:Binding(get:{rename != nil},set:{if !$0 {rename = nil}})) {
+            TextField("Name",text:$name)
+            Button("Save") { if let folder = rename { do { try LibraryNames.write(name,to:folder); revision += 1 } catch { self.error = error.localizedDescription } }; rename = nil }
+            Button("Cancel",role:.cancel) { rename = nil }
         }
+        .alert("Library error",isPresented:Binding(get:{error != nil},set:{if !$0 {error = nil}})) { Button("OK") { error = nil } } message: { Text(error ?? "") }
+        .confirmationDialog("Permanently delete selected captures?",isPresented:$confirmDelete,titleVisibility:.visible) {
+            Button("Delete \(selection.count) items",role:.destructive) {
+                for folder in selection.intersection(Set(folders)) { do { try FileManager.default.removeItem(at:folder) } catch { self.error = error.localizedDescription } }
+                selection.removeAll(); selecting = false; store.refreshTakes(); revision += 1
+            }
+            Button("Cancel",role:.cancel) {}
+        }
+    }
+    private func row(_ folder: URL) -> some View {
+        HStack(spacing:12) {
+            Button {
+                if selecting { toggle(folder) } else if !hdr { playback = folder }
+            } label: {
+                HStack(spacing:12) {
+                    if selecting { Image(systemName:selection.contains(folder) ? "checkmark.circle.fill" : "circle").foregroundStyle(coral) }
+                    Image(systemName:hdr ? "globe" : "film").font(.title3).foregroundStyle(coral)
+                    VStack(alignment:.leading,spacing:5) {
+                        Text(title(folder)).font(.headline).foregroundStyle(.white)
+                        Text(hdr ? "Environment HDRI" : "Video and tracking data").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength:0)
+                }.frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            if !selecting {
+                Button { name = title(folder); rename = folder } label: { Image(systemName:"pencil").frame(width:44,height:44) }.buttonStyle(.plain).foregroundStyle(coral).accessibilityLabel("Rename")
+                if hdr {
+                    ShareLink(item:folder.appendingPathComponent("Environment.hdr")) { Image(systemName:"square.and.arrow.up").frame(width:44,height:44) }.buttonStyle(.plain).foregroundStyle(coral).accessibilityLabel("Export HDRI")
+                } else {
+                    Button { export = folder } label: { Image(systemName:"square.and.arrow.up").frame(width:44,height:44) }.buttonStyle(.plain).foregroundStyle(coral).accessibilityLabel("Export recording")
+                }
+            }
+        }.padding(.vertical,12)
     }
 }
 
