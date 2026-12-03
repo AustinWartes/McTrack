@@ -15,6 +15,7 @@ struct HDRShot {
     let w: Int
     let h: Int
     let rgb: [Float]
+    var depth: HDRDepth? = nil
 }
 
 // First-pass radiance estimate from ARKit's processed camera stream, not RAW.
@@ -195,6 +196,9 @@ enum HDRBake {
         let (views, warps) = refinedViews(shots)
         progress(0.04, "Matching overlap brightness and color")
         let gains = overlapGains(shots, views)
+        let center = shots.map { SIMD3<Float>($0.pose.columns.3.x,$0.pose.columns.3.y,$0.pose.columns.3.z) }.reduce(.zero,+)/Float(max(1,shots.count))
+        let depthViews = shots.map { simd_inverse($0.pose) }
+        let depthOrigins = depthViews.map { simd_mul($0,SIMD4<Float>(center.x,center.y,center.z,1)) }
         let fullTurn: Double = 2.0 * Double.pi
         let longitude: [Double] = (0..<w).map { x -> Double in
             let fraction: Double = (Double(x) + 0.5) / Double(w)
@@ -223,8 +227,28 @@ enum HDRBake {
                     var u = s.k.columns.0.x*q.x/z+s.k.columns.2.x
                     var v = s.k.columns.2.y-s.k.columns.1.y*q.y/z
                     if u < 1 || v < 1 || u >= Float(s.w-2) || v >= Float(s.h-2) { continue }
-                    let shift = warps[i].sample(u,v,s.w,s.h)
-                    u += shift.x; v += shift.y
+                    var depthUsed = false
+                    if let depth=s.depth {
+                        let ray=simd_mul(depthViews[i],d), origin=depthOrigins[i]
+                        if ray.z < -0.01 {
+                            var du=s.k.columns.0.x*ray.x/(-ray.z)+s.k.columns.2.x
+                            var dv=s.k.columns.2.y-s.k.columns.1.y*ray.y/(-ray.z)
+                            var previous: Float? = nil
+                            for _ in 0..<4 {
+                                guard let distance=depth.sample(du,dv,s.w,s.h) else { depthUsed=false; break }
+                                let t=(-distance-origin.z)/ray.z
+                                guard t>0.15 else { depthUsed=false; break }
+                                let point=origin+ray*t
+                                let nu=s.k.columns.0.x*point.x/(-point.z)+s.k.columns.2.x
+                                let nv=s.k.columns.2.y-s.k.columns.1.y*point.y/(-point.z)
+                                depthUsed = previous.map { abs($0-distance)<max(0.04,distance*0.05) } ?? false
+                                depthUsed = depthUsed && simd_length(SIMD2(nu-du,nv-dv))<2
+                                du=nu; dv=nv; previous=distance
+                            }
+                            if depthUsed { u=du; v=dv }
+                        }
+                    }
+                    if !depthUsed { let shift=warps[i].sample(u,v,s.w,s.h); u+=shift.x; v+=shift.y }
                     if u < 1 || v < 1 || u >= Float(s.w-2) || v >= Float(s.h-2) { continue }
                     let edge = min(min(u,Float(s.w-1)-u),min(v,Float(s.h-1)-v))
                     let shortSide: Float = Float(min(s.w, s.h))
@@ -293,7 +317,8 @@ enum HDRBake {
             let a=at(ix,iy)*(1-fx)+at(ix+1,iy)*fx
             let b=at(ix,iy+1)*(1-fx)+at(ix+1,iy+1)*fx
             let i=y*w+x
-            let gain = exp((a*(1-fy)+b*fy).x)
+            let peak = max(panorama[i].x,max(panorama[i].y,panorama[i].z))
+            let gain = exp((a*(1-fy)+b*fy).x / max(1,peak))
             panorama[i] *= gain
         }}
         progress(0.76, "Filling coverage gaps")
@@ -391,7 +416,7 @@ private final class HDRController: NSObject, ObservableObject, ARSessionDelegate
     private var stableSince: Double?
     private let evs: [Double] = [0,-2,-4,2,4]
     override init() { super.init(); session.delegate = self; session.delegateQueue = .main }
-    func run() { session.delegate = self; session.delegateQueue = .main; let config = ARWorldTrackingConfiguration(); config.worldAlignment = .gravity; session.run(config, options: [.resetTracking,.removeExistingAnchors]) }
+    func run() { session.delegate = self; session.delegateQueue = .main; let config = ARWorldTrackingConfiguration(); config.worldAlignment = .gravity; if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) { config.frameSemantics.insert(.sceneDepth) }; session.run(config, options: [.resetTracking,.removeExistingAnchors]) }
     func stop() { generation += 1; frozenPreview = nil; restore(); session.pause() }
     private func recoverExposure() {
         generation += 1
@@ -513,6 +538,7 @@ private final class HDRController: NSObject, ObservableObject, ARSessionDelegate
         guard f.timestamp >= readyAt else { return }
         guard let last = lastPose, alignment > 0.966, simd_dot(forward,-SIMD3<Float>(last.columns.2.x,last.columns.2.y,last.columns.2.z)) > 0.996 else { retry("Hold steady while exposures are captured."); return }
         guard let d = device else { retry("Camera unavailable."); return }
+        let depth = evIndex == 0 ? HDRDepth.capture(f.sceneDepth) : nil
         let buffer = f.capturedImage
         let k0 = f.camera.intrinsics
         let ratio = Float(max(1e-9,CMTimeGetSeconds(d.exposureDuration)*Double(d.iso)/baseline))
@@ -539,6 +565,7 @@ private final class HDRController: NSObject, ObservableObject, ARSessionDelegate
             do {
                 let base = archive.appendingPathComponent("Sources/point-\(pointID)-ev-\(bracketID)")
                 try Data(bytes).write(to:base.appendingPathExtension("rgba"),options:.atomic)
+                if let depth { try? depth.save(base) } else { try? FileManager.default.removeItem(at:base.appendingPathExtension("depth")) }
                 let info: [String:Any] = ["width":w,"height":h,"pose":HDRArchive.matrix(pose),"intrinsics":HDRArchive.matrix(k),"ratio":ratio,"duration":duration,"iso":iso,"format":"RGBA8 sRGB"]
                 try JSONSerialization.data(withJSONObject:info).write(to:base.appendingPathExtension("json"),options:.atomic)
             } catch { DispatchQueue.main.async { if self?.generation == token { self?.retry(error.localizedDescription) } }; return }
@@ -686,46 +713,3 @@ private struct HDRPie: Shape {
     }
 }
 
-struct HDRLibraryView: View {
-    let close: () -> Void
-    var embedded = false
-    @State private var rename: URL?
-    @State private var name = ""
-    @State private var revision = 0
-    @State private var selecting = false
-    @State private var selection = Set<URL>()
-    @State private var confirmDelete = false
-    @State private var error: String?
-    private var files: [URL] {
-        let root = FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("HDRI")
-        return ((try? FileManager.default.contentsOfDirectory(at:root,includingPropertiesForKeys:nil)) ?? []).map { $0.appendingPathComponent("Environment.hdr") }.filter { FileManager.default.fileExists(atPath:$0.path) }.sorted { HDRArchive.newer($0.deletingLastPathComponent(),$1.deletingLastPathComponent()) }
-    }
-    var body: some View {
-        NavigationStack {
-            List {
-                if files.isEmpty { Text("No completed HDRIs yet.").foregroundStyle(.secondary) }
-                ForEach(files,id:\.self) { url in
-                    let folder = url.deletingLastPathComponent()
-                    VStack(alignment:.leading,spacing:12) {
-                        HStack {
-                            if selecting { Button { if selection.contains(folder) { selection.remove(folder) } else { selection.insert(folder) } } label: { Image(systemName:selection.contains(folder) ? "checkmark.circle.fill" : "circle") }.buttonStyle(.borderless) }; Text(LibraryNames.read(folder, fallback:"Environment HDRI")).font(.headline)
-                            Spacer()
-                            Button { name = LibraryNames.read(folder,fallback:"Environment HDRI"); rename = folder } label: { Image(systemName:"pencil") }.buttonStyle(.borderless)
-                        }
-                        if let date = (try? url.resourceValues(forKeys:[.creationDateKey]))?.creationDate { Text(date.formatted()).font(.caption).foregroundStyle(.secondary) }
-                        ShareLink(item:url) { Label("Export HDRI",systemImage:"square.and.arrow.up") }.buttonStyle(.borderless)
-                        let metadata = folder.appendingPathComponent("hdri.json")
-                        if FileManager.default.fileExists(atPath:metadata.path) { ShareLink(item:metadata) { Label("Export metadata",systemImage:"doc.text") }.buttonStyle(.borderless) }
-                    }.padding(.vertical,6)
-                }
-            }.id(revision).safeAreaInset(edge:.bottom) { HStack { Button(selecting ? "Cancel" : "Select") { selecting.toggle(); selection.removeAll() }; Spacer(); if selecting { Button("Select all") { selection = Set(files.map { $0.deletingLastPathComponent() }) }; Button("Delete (\(selection.count))",role:.destructive) { confirmDelete = true }.disabled(selection.isEmpty) } }.padding().background(.ultraThinMaterial) }
-            .confirmationDialog("Permanently delete selected HDRIs?",isPresented:$confirmDelete,titleVisibility:.visible) { Button("Delete",role:.destructive) { for folder in selection { do { try FileManager.default.removeItem(at:folder) } catch { self.error = error.localizedDescription } }; selection.removeAll(); selecting = false; revision += 1 } }
-            .navigationTitle("HDRI Library").toolbar { if !embedded { ToolbarItem(placement:.topBarTrailing) { Button("Done",action:close) } } }
-            .alert("Rename HDRI",isPresented:Binding(get:{rename != nil},set:{if !$0 {rename = nil}})) {
-                TextField("Name",text:$name)
-                Button("Save") { if let folder = rename { do { try LibraryNames.write(name,to:folder); revision += 1 } catch { self.error = error.localizedDescription } }; rename = nil }
-                Button("Cancel",role:.cancel) { rename = nil }
-            }.alert("Could not rename",isPresented:Binding(get:{error != nil},set:{if !$0 {error = nil}})) { Button("OK") {error = nil} } message: {Text(error ?? "")}
-        }.tint(Color(red:1,green:0.32,blue:0.42))
-    }
-}

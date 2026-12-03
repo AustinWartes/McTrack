@@ -39,7 +39,6 @@ struct CaptureLibrary: View {
     @State private var error: String?
     @State private var revision = 0
     @State private var hdrExport: URL?
-    @State private var diagnosticStage: String?
     @State private var rebuilding = false
     @State private var pendingRebuild: URL?
     @State private var rebuildProgress = 0.0
@@ -135,19 +134,6 @@ struct CaptureLibrary: View {
                 }
             }
         }
-        .overlay {
-            if let stage = diagnosticStage {
-                ZStack {
-                    Color.black.opacity(0.55).ignoresSafeArea()
-                    VStack(spacing:16) {
-                        ProgressView().tint(coral)
-                        Text("Exporting reconstruction data").font(.headline)
-                        Text(stage).font(.subheadline).foregroundStyle(.secondary)
-                        Text("Keep McTrack open. This archive may be several hundred MB.").font(.caption).foregroundStyle(.secondary)
-                    }.multilineTextAlignment(.center).padding(24).frame(maxWidth:340).background(charcoal,in:RoundedRectangle(cornerRadius:24)).padding(16)
-                }
-            }
-        }
         .alert("Library error",isPresented:Binding(get:{error != nil},set:{if !$0 {error = nil}})) { Button("OK") { error = nil } } message: { Text(error ?? "") }
         .confirmationDialog("Permanently delete selected captures?",isPresented:$confirmDelete,titleVisibility:.visible) {
             Button("Delete \(selection.count) items",role:.destructive) {
@@ -157,25 +143,6 @@ struct CaptureLibrary: View {
             Button("Cancel",role:.cancel) {}
         }
     }
-    private func prepareDiagnostic(_ folder: URL) {
-        let name = title(folder)
-        diagnosticStage = "Reading saved sources…"
-        UIApplication.shared.isIdleTimerDisabled = true
-        DispatchQueue.global(qos:.userInitiated).async {
-            do {
-                let url = try HDRDiagnosticExport.make(folder:folder,name:name) { stage in
-                    DispatchQueue.main.async { diagnosticStage = stage }
-                }
-                DispatchQueue.main.async {
-                    diagnosticStage = nil; UIApplication.shared.isIdleTimerDisabled = false; hdrExport = url
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    diagnosticStage = nil; UIApplication.shared.isIdleTimerDisabled = false; self.error = error.localizedDescription
-                }
-            }
-        }
-    }
     private func prepareHDR(_ folder: URL) {
         do {
             let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -183,7 +150,12 @@ struct CaptureLibrary: View {
             let clean = title(folder).replacingOccurrences(of:"/",with:"-").replacingOccurrences(of:"\\",with:"-")
             let url = root.appendingPathComponent(clean.isEmpty ? "Environment.hdr" : clean+".hdr")
             try FileManager.default.copyItem(at:folder.appendingPathComponent("Environment.hdr"),to:url)
-            hdrExport = url
+            let meta=folder.appendingPathComponent("hdri.json")
+            if let data=try? Data(contentsOf:meta), let obj=(try? JSONSerialization.jsonObject(with:data)) as? [String:Any], obj["sunDirectionARKit"] != nil {
+                let zip=root.appendingPathComponent(clean+".zip")
+                try ExportArchive.zip([(url,"Environment.hdr"),(meta,"hdri.json")],to:zip)
+                hdrExport=zip
+            } else { hdrExport = url }
         } catch { self.error = error.localizedDescription }
     }
     private func reprocess(_ folder: URL) {
@@ -201,8 +173,8 @@ struct CaptureLibrary: View {
                 let newHash = SHA256.hash(data:try Data(contentsOf:url,options:.mappedIfSafe))
                 let changed = oldHash != newHash
                 let elapsed = Date().timeIntervalSince(start)
-                let result = String(format:"22 source images • %.1f seconds\n%@\n%.2f%% gap-filled • Stitcher 1.4.5",elapsed,changed ? "HDRI replaced: image bytes changed." : "Reconstruction succeeded: image bytes identical.",missing*100) + "\n" + (rebuilt.warning ?? "Original exposure brackets reconstructed.")
-                let report: [String:Any] = ["algorithm":"1.4.5","fallback":rebuilt.warning ?? "None","sourceCount":shots.count,"seconds":elapsed,"changed":changed,"uncoveredFraction":missing,"sha256":newHash.map { String(format:"%02x",Int($0)) }.joined(),"date":ISO8601DateFormatter().string(from:Date())]
+                let result = String(format:"22 source images • %.1f seconds\n%@\n%.2f%% gap-filled • Stitcher 1.5.0",elapsed,changed ? "HDRI replaced: image bytes changed." : "Reconstruction succeeded: image bytes identical.",missing*100) + "\n" + (rebuilt.warning ?? "Original exposure brackets reconstructed.")
+                let report: [String:Any] = ["algorithm":"1.5.0","fallback":rebuilt.warning ?? "None","sourceCount":shots.count,"seconds":elapsed,"changed":changed,"uncoveredFraction":missing,"sha256":newHash.map { String(format:"%02x",Int($0)) }.joined(),"date":ISO8601DateFormatter().string(from:Date())]
                 if let data = try? JSONSerialization.data(withJSONObject:report,options:.prettyPrinted) { try? data.write(to:folder.appendingPathComponent("reprocess.json"),options:.atomic) }
                 DispatchQueue.main.async { rebuildProgress = 1; rebuildStage = "Finished"; revision += 1; rebuildResult = result; UIApplication.shared.isIdleTimerDisabled = false }
             } catch { DispatchQueue.main.async { rebuildStage = "Failed"; rebuildResult = error.localizedDescription; UIApplication.shared.isIdleTimerDisabled = false } }
@@ -227,14 +199,7 @@ struct CaptureLibrary: View {
                 Button { name = title(folder); rename = folder } label: { Image(systemName:"pencil").frame(width:44,height:44) }.buttonStyle(.plain).foregroundStyle(coral).accessibilityLabel("Rename")
                 if hdr {
                     if HDRArchive.available(folder) { Button { pendingRebuild = folder } label: { Image(systemName:"arrow.clockwise").frame(width:32,height:44) }.buttonStyle(.plain).foregroundStyle(coral).accessibilityLabel("Reprocess HDRI") }
-                    if HDRArchive.available(folder) {
-                        Menu {
-                            Button { prepareHDR(folder) } label: { Label("Export HDRI (.hdr)",systemImage:"globe") }
-                            Button { prepareDiagnostic(folder) } label: { Label("Export reconstruction data (.zip)",systemImage:"archivebox") }
-                        } label: { Image(systemName:"square.and.arrow.up").frame(width:44,height:44).foregroundStyle(coral) }.accessibilityLabel("Export HDRI options")
-                    } else {
-                        Button { prepareHDR(folder) } label: { Image(systemName:"square.and.arrow.up").frame(width:44,height:44) }.buttonStyle(.plain).foregroundStyle(coral).accessibilityLabel("Export HDRI")
-                    }
+                    Button { prepareHDR(folder) } label: { Image(systemName:"square.and.arrow.up").frame(width:44,height:44) }.buttonStyle(.plain).foregroundStyle(coral).accessibilityLabel("Export HDRI")
                 } else {
                     Button { export = folder } label: { Image(systemName:"square.and.arrow.up").frame(width:44,height:44) }.buttonStyle(.plain).foregroundStyle(coral).accessibilityLabel("Export recording")
                 }
