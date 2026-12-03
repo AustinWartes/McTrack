@@ -70,20 +70,23 @@ struct HDRViewer: View {
     @State private var loading = false
     @State private var token = UUID()
     var body: some View {
-        VStack(spacing:0) {
-            HStack { Button(action:close) { Image(systemName:"chevron.left") }; Spacer(); Text(LibraryNames.read(folder,fallback:"Environment HDRI")).font(.headline).lineLimit(1); Spacer(); Button("Done",action:close) }.padding()
+        GeometryReader { geo in
             ZStack {
-                Color.black
-                if let image { HDRSphereView(image:image,motion:motion,reset:reset) }
+                Color.black.ignoresSafeArea()
+                if let image { HDRSphereView(image:image,motion:motion,reset:reset).ignoresSafeArea() }
                 if loading { ProgressView("Loading panorama…").padding().background(.ultraThinMaterial,in:RoundedRectangle(cornerRadius:12)) }
-                if let error { Text(error).padding() }
-            }.frame(maxWidth:.infinity,maxHeight:.infinity)
-            ViewThatFits(in:.horizontal) {
-                HStack(spacing:18) { motionControls; exposureControls }
-                VStack(spacing:8) { motionControls; exposureControls }
-            }.padding(.horizontal,16).padding(.vertical,8)
-
-        }.background(Color(red:0.075,green:0.08,blue:0.095)).preferredColorScheme(.dark).onAppear { load() }.onDisappear { token = UUID() }
+                if let error { Text(error).padding().background(.regularMaterial,in:RoundedRectangle(cornerRadius:12)) }
+                VStack {
+                    HStack { Button(action:close) { Image(systemName:"chevron.left") }; Spacer(); Text(LibraryNames.read(folder,fallback:"Environment HDRI")).font(.headline).lineLimit(1); Spacer(); Button("Done",action:close) }
+                        .padding(12).background(.ultraThinMaterial,in:Capsule())
+                    Spacer(minLength:0)
+                    ViewThatFits(in:.horizontal) {
+                        HStack(spacing:18) { motionControls; exposureControls }
+                        VStack(spacing:8) { motionControls; exposureControls }
+                    }.padding(12).background(.ultraThinMaterial,in:RoundedRectangle(cornerRadius:20))
+                }.padding(.horizontal,12).padding(.vertical,4)
+            }.onChange(of:geo.size) { _ in reset += 1 }
+        }.preferredColorScheme(.dark).onAppear { load() }.onDisappear { token = UUID() }
     }
     private var motionControls: some View {
         HStack(spacing:16) {
@@ -151,7 +154,9 @@ private struct HDRSphereView: UIViewRepresentable {
                 let basis = simd_quatf(angle:angle,axis:SIMD3<Float>(0,0,1))
                 let screen = current * basis
                 if self.reference == nil || self.orientation != orientation {
-                    self.reference = screen * self.device.inverse
+                    self.yaw = 0; self.pitch = 0
+                    self.device = simd_quatf(angle:0,axis:SIMD3<Float>(0,1,0))
+                    self.reference = screen
                     self.orientation = orientation
                 }
                 if let reference = self.reference { self.device = reference.inverse * screen; self.apply() }

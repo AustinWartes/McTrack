@@ -40,6 +40,7 @@ struct CaptureLibrary: View {
     @State private var revision = 0
     @State private var hdrExport: URL?
     @State private var rebuilding = false
+    @State private var pendingRebuild: URL?
     @State private var rebuildProgress = 0.0
     @State private var rebuildStage = ""
     private let coral = Color(red:1,green:0.32,blue:0.42)
@@ -111,6 +112,10 @@ struct CaptureLibrary: View {
                 } else { Text("Keep McTrack open until finished.").font(.caption) }
             }.padding(30).tint(coral).interactiveDismissDisabled()
         }
+        .confirmationDialog("Reprocess this HDRI?",isPresented:Binding(get:{pendingRebuild != nil},set:{if !$0 {pendingRebuild = nil}}),titleVisibility:.visible) {
+            Button("Reprocess") { if let folder = pendingRebuild { pendingRebuild = nil; reprocess(folder) } }
+            Button("Cancel",role:.cancel) { pendingRebuild = nil }
+        } message: { Text("The existing HDRI is kept until reconstruction succeeds.") }
         .alert("Library error",isPresented:Binding(get:{error != nil},set:{if !$0 {error = nil}})) { Button("OK") { error = nil } } message: { Text(error ?? "") }
         .confirmationDialog("Permanently delete selected captures?",isPresented:$confirmDelete,titleVisibility:.visible) {
             Button("Delete \(selection.count) items",role:.destructive) {
@@ -135,7 +140,7 @@ struct CaptureLibrary: View {
         DispatchQueue.global(qos:.userInitiated).async {
             do {
                 let shots = try HDRArchive.load(folder)
-                guard shots.count == 22 else { throw CocoaError(.fileReadCorruptFile) }
+                guard shots.count == 22 else { throw NSError(domain:"McTrack Sources",code:4,userInfo:[NSLocalizedDescriptionKey:"Expected 22 source images, found \(shots.count). "]) }
                 let start = Date()
                 let url = folder.appendingPathComponent("Environment.hdr")
                 let oldHash = SHA256.hash(data:try Data(contentsOf:url,options:.mappedIfSafe))
@@ -143,8 +148,8 @@ struct CaptureLibrary: View {
                 let newHash = SHA256.hash(data:try Data(contentsOf:url,options:.mappedIfSafe))
                 let changed = oldHash != newHash
                 let elapsed = Date().timeIntervalSince(start)
-                let result = String(format:"22 source images • %.1f seconds\n%@\n%.2f%% gap-filled • Stitcher 1.3.7",elapsed,changed ? "HDRI replaced: image bytes changed." : "Reconstruction succeeded: image bytes identical.",missing*100)
-                let report: [String:Any] = ["algorithm":"1.3.7","sourceCount":shots.count,"seconds":elapsed,"changed":changed,"uncoveredFraction":missing,"sha256":newHash.map { String(format:"%02x",Int($0)) }.joined(),"date":ISO8601DateFormatter().string(from:Date())]
+                let result = String(format:"22 source images • %.1f seconds\n%@\n%.2f%% gap-filled • Stitcher 1.4.0",elapsed,changed ? "HDRI replaced: image bytes changed." : "Reconstruction succeeded: image bytes identical.",missing*100)
+                let report: [String:Any] = ["algorithm":"1.4.0","sourceCount":shots.count,"seconds":elapsed,"changed":changed,"uncoveredFraction":missing,"sha256":newHash.map { String(format:"%02x",Int($0)) }.joined(),"date":ISO8601DateFormatter().string(from:Date())]
                 if let data = try? JSONSerialization.data(withJSONObject:report,options:.prettyPrinted) { try? data.write(to:folder.appendingPathComponent("reprocess.json"),options:.atomic) }
                 DispatchQueue.main.async { rebuildProgress = 1; rebuildStage = "Finished"; revision += 1; rebuildResult = result; UIApplication.shared.isIdleTimerDisabled = false }
             } catch { DispatchQueue.main.async { rebuildStage = "Failed"; rebuildResult = error.localizedDescription; UIApplication.shared.isIdleTimerDisabled = false } }
@@ -168,7 +173,7 @@ struct CaptureLibrary: View {
             if !selecting {
                 Button { name = title(folder); rename = folder } label: { Image(systemName:"pencil").frame(width:44,height:44) }.buttonStyle(.plain).foregroundStyle(coral).accessibilityLabel("Rename")
                 if hdr {
-                    if FileManager.default.fileExists(atPath:folder.appendingPathComponent("Sources").path) { Button { reprocess(folder) } label: { Image(systemName:"arrow.clockwise").frame(width:32,height:44) }.buttonStyle(.plain).foregroundStyle(coral).accessibilityLabel("Reprocess HDRI") }
+                    if HDRArchive.available(folder) { Button { pendingRebuild = folder } label: { Image(systemName:"arrow.clockwise").frame(width:32,height:44) }.buttonStyle(.plain).foregroundStyle(coral).accessibilityLabel("Reprocess HDRI") }
                     Button { prepareHDR(folder) } label: { Image(systemName:"square.and.arrow.up").frame(width:44,height:44) }.buttonStyle(.plain).foregroundStyle(coral).accessibilityLabel("Export HDRI")
                 } else {
                     Button { export = folder } label: { Image(systemName:"square.and.arrow.up").frame(width:44,height:44) }.buttonStyle(.plain).foregroundStyle(coral).accessibilityLabel("Export recording")

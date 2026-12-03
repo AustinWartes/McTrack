@@ -29,7 +29,7 @@ enum HDRBake {
         }
         for i in shots.indices { for j in shots.indices where j > i {
             let a = shots[i], b = shots[j]
-            let transform = simd_mul(views[j],a.pose)
+            let transform = simd_mul(views[j],simd_inverse(views[i]))
             var ratios: [[Float]] = [[],[],[]]
             let step = max(8,min(a.w,a.h)/32)
             for y in stride(from:step,to:a.h-step,by:step) { for x in stride(from:step,to:a.w-step,by:step) {
@@ -65,11 +65,81 @@ enum HDRBake {
         }
         return offsets.map { v in SIMD3<Float>(exp(max(-0.7,min(0.7,v.x))),exp(max(-0.7,min(0.7,v.y))),exp(max(-0.7,min(0.7,v.z)))) }
     }
+    // Match textured patches in the ARKit-predicted overlap. Estimate bounded
+    // world-space rotation corrections; reject ambiguous or inconsistent matches.
+    static func refinedViews(_ shots: [HDRShot]) -> [simd_float4x4] {
+        let views = shots.map { simd_inverse($0.pose) }
+        var edges: [(Int,Int,SIMD3<Float>)] = []
+        func lum(_ s: HDRShot,_ x:Int,_ y:Int) -> Float {
+            let i = (y*s.w+x)*3
+            return log(0.01 + max(0,0.2126*s.rgb[i]+0.7152*s.rgb[i+1]+0.0722*s.rgb[i+2]))
+        }
+        func ray(_ s: HDRShot,_ x:Float,_ y:Float) -> SIMD4<Float> {
+            SIMD4<Float>((x-s.k.columns.2.x)/s.k.columns.0.x,(s.k.columns.2.y-y)/s.k.columns.1.y,-1,0)
+        }
+        func world(_ s:HDRShot,_ x:Float,_ y:Float) -> SIMD3<Float> {
+            let r = simd_mul(s.pose,ray(s,x,y)); return simd_normalize(SIMD3<Float>(r.x,r.y,r.z))
+        }
+        for i in shots.indices { for j in shots.indices where j > i {
+            let a = shots[i], b = shots[j], t = simd_mul(views[j],a.pose)
+            var matches: [SIMD3<Float>] = []
+            for y in stride(from:24,to:a.h-24,by:40) { for x in stride(from:24,to:a.w-24,by:40) {
+                var patch:[(Int,Int,Float)] = []
+                var ok = true
+                for dy in stride(from:-6,through:6,by:3) { for dx in stride(from:-6,through:6,by:3) {
+                    let q = simd_mul(t,ray(a,Float(x+dx),Float(y+dy)))
+                    if q.z >= -0.1 { ok = false; continue }
+                    let u = b.k.columns.0.x*q.x/(-q.z)+b.k.columns.2.x
+                    let v = b.k.columns.2.y-b.k.columns.1.y*q.y/(-q.z)
+                    if u < 20 || v < 20 || u >= Float(b.w-20) || v >= Float(b.h-20) { ok = false; continue }
+                    patch.append((Int(u.rounded()),Int(v.rounded()),lum(a,x+dx,y+dy)))
+                } }
+                guard ok, patch.count == 25 else { continue }
+                let mean = patch.reduce(Float(0)) { $0+$1.2 }/25
+                let av = patch.map { $0.2-mean }; let energy = av.reduce(Float(0)) { $0+$1*$1 }
+                if energy < 0.12 { continue }
+                func score(_ dx:Int,_ dy:Int) -> Float {
+                    let vals = patch.map { lum(b,$0.0+dx,$0.1+dy) }
+                    let m = vals.reduce(0,+)/25
+                    var dot:Float = 0, norm:Float = 0
+                    for k in 0..<25 { let v = vals[k]-m; dot += av[k]*v; norm += v*v }
+                    return dot/sqrt(max(0.000001,energy*norm))
+                }
+                var best:Float = -1, second:Float = -1; var bx=0, by=0
+                for dy in stride(from:-15,through:15,by:3) { for dx in stride(from:-15,through:15,by:3) {
+                    let v = score(dx,dy); if v > best { second = best; best = v; bx=dx; by=dy } else { second=max(second,v) }
+                } }
+                guard best > 0.85, best-second > 0.035, abs(bx)<15, abs(by)<15 else { continue }
+                let mid = patch[12]
+                let r1 = world(a,Float(x),Float(y)), r2 = world(b,Float(mid.0+bx),Float(mid.1+by))
+                matches.append(simd_cross(r2,r1))
+            } }
+            guard matches.count >= 6 else { continue }
+            var median = SIMD3<Float>.zero
+            for c in 0..<3 { let v = matches.map { $0[c] }.sorted(); median[c] = v[v.count/2] }
+            let inliers = matches.filter { simd_length($0-median)<0.009 }
+            if inliers.count >= 6 && inliers.count*2 >= matches.count && simd_length(median)<0.035 { edges.append((i,j,median)) }
+        } }
+        var corrections = [SIMD3<Float>](repeating:.zero,count:shots.count)
+        for _ in 0..<40 {
+            var sums = [SIMD3<Float>](repeating:.zero,count:shots.count), weights = [Float](repeating:1,count:shots.count)
+            for (i,j,d) in edges { sums[i] += corrections[j]-d; sums[j] += corrections[i]+d; weights[i]+=1; weights[j]+=1 }
+            for i in corrections.indices { corrections[i] = corrections[i]*0.5 + sums[i]/weights[i]*0.5 }
+        }
+        return shots.indices.map { i in
+            let c = corrections[i], length = simd_length(c)
+            if length < 0.00001 { return views[i] }
+            let q = simd_quatf(angle:min(length,0.025),axis:c/length)
+            let rotation = simd_float4x4(q)
+            return simd_inverse(simd_mul(rotation,shots[i].pose))
+        }
+    }
     static func write(_ shots: [HDRShot], to url: URL, progress: (Double, String) -> Void) throws -> Double {
         let w = 4096, h = 2048
         var data = Data("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y \(h) +X \(w)\n".utf8)
-        let views = shots.map { simd_inverse($0.pose) }
-        progress(0, "Matching overlap brightness and color")
+        progress(0, "Matching overlapping image features")
+        let views = refinedViews(shots)
+        progress(0.04, "Matching overlap brightness and color")
         let gains = overlapGains(shots, views)
         let fullTurn: Double = 2.0 * Double.pi
         let longitude: [Double] = (0..<w).map { x -> Double in
@@ -423,6 +493,9 @@ private struct HDRPreview: UIViewRepresentable {
 struct HDRCaptureView: View {
     @StateObject private var model = HDRController()
     @State private var selected = false
+    @State private var naming = false
+    @State private var captureName = ""
+    @State private var nameError: String?
     let close: () -> Void
     private let coral = Color(red:1,green:0.32,blue:0.42)
     private func choice(_ title: String, _ subtitle: String, _ symbol: String, _ direct: Bool) -> some View {
@@ -466,7 +539,7 @@ struct HDRCaptureView: View {
                             }
                         } else if model.direct && model.sun == nil { Circle().stroke(coral,lineWidth:2).frame(width:76,height:76) }
                         VStack(spacing:12) {
-                            HStack { Button(action:close) { Image(systemName:"chevron.left").padding(10).background(.black.opacity(0.5),in:Circle()) }.disabled(model.count == 22 && model.busy); Spacer(); Text("Capture HDRI").font(.headline); Spacer() }.padding()
+                            HStack { Button(action:close) { Image(systemName:"chevron.left").padding(10).background(.black.opacity(0.5),in:Circle()) }.disabled(model.count == 22 && (model.busy || model.output != nil)); Spacer(); Text("Capture HDRI").font(.headline); Spacer() }.padding()
                             Spacer()
                             VStack(spacing:10) {
                                 Text(model.message).font(.system(.subheadline,design:.rounded,weight:.medium))
@@ -477,7 +550,7 @@ struct HDRCaptureView: View {
                                 } else {
                                     ProgressView(value:Double(model.count),total:22).tint(coral)
                                     Text("\(model.count) / 22 points").font(.caption.monospacedDigit())
-                                    if model.output != nil { Button("Done") { close() }.buttonStyle(.borderedProminent); Text("Saved to HDRI Library").font(.caption) }
+                                    if model.output != nil { Button("Name HDRI") { naming = true }.buttonStyle(.borderedProminent); Text("Saved to HDRI Library").font(.caption) }
                                     else if model.count == 22 && model.busy { ProgressView(value:model.bakeProgress).tint(coral); Text("\(Int(model.bakeProgress*100))% · Keep McTrack open until finished.").font(.caption) }
                                 }
                             }.padding().frame(maxWidth:.infinity).background(.ultraThinMaterial,in:RoundedRectangle(cornerRadius:18)).padding()
@@ -486,6 +559,17 @@ struct HDRCaptureView: View {
                 }
             }
         }.foregroundStyle(.white).tint(coral).preferredColorScheme(.dark)
+        .onChange(of:model.output) { url in if url != nil { naming = true } }
+        .sheet(isPresented:$naming) {
+            VStack {
+                RenamePanel(title:"Name your HDRI",name:$captureName,save:{
+                    guard let url = model.output else { return }
+                    do { try LibraryNames.write(captureName,to:url.deletingLastPathComponent()); naming = false; close() }
+                    catch { nameError = error.localizedDescription }
+                },cancel:nil)
+                if let nameError { Text(nameError).font(.caption).foregroundStyle(.red) }
+            }.interactiveDismissDisabled()
+        }
     }
 }
 private struct HDRPie: Shape {
