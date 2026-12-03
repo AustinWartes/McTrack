@@ -19,10 +19,58 @@ struct HDRShot {
 
 // First-pass radiance estimate from ARKit's processed camera stream, not RAW.
 enum HDRBake {
+    // Robust pairwise log-radiance ratios on common spherical directions.
+    // Regularized graph solve keeps corrections modest and preserves HDR range.
+    static func overlapGains(_ shots: [HDRShot], _ views: [simd_float4x4]) -> [SIMD3<Float>] {
+        var edges: [(Int,Int,SIMD3<Float>,Float)] = []
+        func sample(_ s: HDRShot, _ u: Int, _ v: Int) -> SIMD3<Float> {
+            let j = (v*s.w+u)*3
+            return SIMD3(s.rgb[j],s.rgb[j+1],s.rgb[j+2])
+        }
+        for i in shots.indices { for j in shots.indices where j > i {
+            let a = shots[i], b = shots[j]
+            let transform = simd_mul(views[j],a.pose)
+            var ratios: [[Float]] = [[],[],[]]
+            let step = max(8,min(a.w,a.h)/32)
+            for y in stride(from:step,to:a.h-step,by:step) { for x in stride(from:step,to:a.w-step,by:step) {
+                let dx = (Float(x)-a.k.columns.2.x)/a.k.columns.0.x
+                let dy = (a.k.columns.2.y-Float(y))/a.k.columns.1.y
+                let q = simd_mul(transform,SIMD4<Float>(dx,dy,-1,0))
+                let z = -q.z
+                if z <= 0.1 { continue }
+                let u = b.k.columns.0.x*q.x/z+b.k.columns.2.x
+                let v = b.k.columns.2.y-b.k.columns.1.y*q.y/z
+                if u < 4 || v < 4 || u >= Float(b.w-4) || v >= Float(b.h-4) { continue }
+                let p = sample(a,x,y), r = sample(b,Int(u),Int(v))
+                for c in 0..<3 where p[c] > 0.008 && r[c] > 0.008 && p[c].isFinite && r[c].isFinite {
+                    ratios[c].append(log(p[c]/r[c]))
+                }
+            } }
+            if ratios.allSatisfy({ $0.count >= 24 }) {
+                var delta = SIMD3<Float>.zero
+                for c in 0..<3 { ratios[c].sort(); delta[c] = ratios[c][ratios[c].count/2] }
+                let confidence = min(Float(1),Float(ratios[0].count)/100)
+                edges.append((i,j,delta,confidence))
+            }
+        } }
+        var offsets = [SIMD3<Float>](repeating:.zero,count:shots.count)
+        for _ in 0..<60 {
+            var sums = [SIMD3<Float>](repeating:.zero,count:shots.count)
+            var weights = [Float](repeating:0.35,count:shots.count)
+            for (i,j,d,w) in edges {
+                sums[i] += (offsets[j]-d)*w; sums[j] += (offsets[i]+d)*w
+                weights[i] += w; weights[j] += w
+            }
+            for i in offsets.indices { offsets[i] = offsets[i]*0.5 + (sums[i]/weights[i])*0.5 }
+        }
+        return offsets.map { v in SIMD3<Float>(exp(max(-0.7,min(0.7,v.x))),exp(max(-0.7,min(0.7,v.y))),exp(max(-0.7,min(0.7,v.z)))) }
+    }
     static func write(_ shots: [HDRShot], to url: URL, progress: (Double, String) -> Void) throws -> Double {
         let w = 4096, h = 2048
         var data = Data("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y \(h) +X \(w)\n".utf8)
         let views = shots.map { simd_inverse($0.pose) }
+        progress(0, "Matching overlap brightness and color")
+        let gains = overlapGains(shots, views)
         let fullTurn: Double = 2.0 * Double.pi
         let longitude: [Double] = (0..<w).map { x -> Double in
             let fraction: Double = (Double(x) + 0.5) / Double(w)
@@ -31,15 +79,15 @@ enum HDRBake {
         var missing = 0
         var panorama = [SIMD3<Float>](repeating: .zero, count: w*h)
         var valid = [Bool](repeating: false, count: w*h)
-        progress(0, "Projecting panorama")
+        progress(0.08, "Projecting panorama")
         for y in 0..<h {
             let lat = Double.pi/2-(Double(y)+0.5)/Double(h)*Double.pi
-            if y % 32 == 0 { progress(0.75 * Double(y)/Double(h), "Projecting panorama") }
+            if y % 32 == 0 { progress(0.08 + 0.67 * Double(y)/Double(h), "Projecting panorama") }
             for x in 0..<w {
                 let a = longitude[x]
                 let d = SIMD4<Float>(Float(cos(lat)*sin(a)), Float(sin(lat)), Float(-cos(lat)*cos(a)), 0)
                 var sum = SIMD3<Float>.zero, total: Float = 0
-                var best = SIMD3<Float>.zero, bestWeight: Float = 0
+                
                 for i in shots.indices {
                     let s = shots[i], q = simd_mul(views[i], d)
                     let z = -q.z
@@ -52,7 +100,7 @@ enum HDRBake {
                     let feather: Float = min(Float(1), (edge / shortSide) * Float(8))
                     let z2: Float = z * z
                     let z4: Float = z2 * z2
-                    let weight: Float = feather * z4 * z4 * z4
+                    let weight: Float = feather * feather * z4 * z4 * z4 * z4 * z4 * z4
                     let ix = Int(u), iy = Int(v), fx = u-Float(ix), fy = v-Float(iy)
                     func pixel(_ xx: Int,_ yy: Int) -> SIMD3<Float> { let j = (yy*s.w+xx)*3; return SIMD3(s.rgb[j],s.rgb[j+1],s.rgb[j+2]) }
                     let wx: Float = 1.0 - fx
@@ -65,17 +113,14 @@ enum HDRBake {
                     let bottom: SIMD3<Float> = b0 + b1
                     let topWeighted: SIMD3<Float> = top * wy
                     let bottomWeighted: SIMD3<Float> = bottom * fy
-                    let p: SIMD3<Float> = topWeighted + bottomWeighted
+                    let p: SIMD3<Float> = (topWeighted + bottomWeighted) * gains[i]
                     let contribution: SIMD3<Float> = p * weight
                     sum += contribution
                     total += weight
-                    if weight > bestWeight { bestWeight = weight; best = p }
+
                 }
                 if total <= 0 { missing += 1; continue }
-                let average = sum/total
-                let disagreement = simd_length(average-best) / max(0.02,simd_length(best))
-                let blend = max(Float(0),min(Float(1),1-disagreement*8))
-                panorama[y*w+x] = best*(1-blend)+average*blend
+                panorama[y*w+x] = sum/total
                 valid[y*w+x] = true
             }
         }

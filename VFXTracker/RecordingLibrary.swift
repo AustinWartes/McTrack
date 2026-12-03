@@ -94,7 +94,7 @@ struct CaptureLibrary: View {
         .sheet(isPresented:Binding(get:{rename != nil},set:{if !$0 {rename = nil}})) {
             RenamePanel(title:hdr ? "Rename HDRI" : "Rename recording",name:$name,save:{ if let folder = rename { do { try LibraryNames.write(name,to:folder); revision += 1 } catch { self.error = error.localizedDescription } }; rename = nil },cancel:{rename = nil})
         }
-        .sheet(isPresented:Binding(get:{hdrExport != nil},set:{if !$0 {hdrExport = nil}})) { if let url = hdrExport { VStack(spacing:24) { Text("Export HDRI").font(.headline); ShareLink(item:url) { Label("Share HDRI",systemImage:"square.and.arrow.up") }.buttonStyle(.borderedProminent); Button("Done") { hdrExport = nil } }.padding(30).presentationDetents([.medium]) } }
+        .sheet(isPresented:Binding(get:{hdrExport != nil},set:{if !$0 {hdrExport = nil}})) { if let url = hdrExport { NativeFileShare(url:url) } }
         .sheet(isPresented:$rebuilding) { VStack(spacing:20) { Text("Reprocessing HDRI").font(.headline); ProgressView(value:rebuildProgress); Text(rebuildStage); Text("Keep McTrack open until finished.").font(.caption) }.padding(30).interactiveDismissDisabled() }
         .alert("Library error",isPresented:Binding(get:{error != nil},set:{if !$0 {error = nil}})) { Button("OK") { error = nil } } message: { Text(error ?? "") }
         .confirmationDialog("Permanently delete selected captures?",isPresented:$confirmDelete,titleVisibility:.visible) {

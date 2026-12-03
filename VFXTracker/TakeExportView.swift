@@ -21,24 +21,38 @@ struct TakeExportView: View {
                 Toggle("Include HDRI",isOn:$include).onChange(of:include) { _ in package = nil }
                 if include { Picker("Environment",selection:$selected) { Text("Choose HDRI").tag(nil as URL?); ForEach(environments,id:\.self) { url in Text(LibraryNames.read(url,fallback:"Environment HDRI")).tag(Optional(url)) } }.onChange(of:selected) { _ in package = nil } }
                 if busy { ProgressView("Preparing export…") }
-                else if let package { ShareLink(item:package) { Label("Share package",systemImage:"square.and.arrow.up") } }
-                else if !include { ShareLink(item:folder) { Label("Export recording",systemImage:"square.and.arrow.up") } }
-                else { Button("Prepare export") { prepare() }.disabled(selected == nil) }
+                else { Button("Export recording") { prepare() }.disabled(include && selected == nil) }
                 if let error { Text(error).foregroundStyle(.red) }
             }.disabled(busy).navigationTitle("Export recording").toolbar { ToolbarItem(placement:.topBarTrailing) { Button("Done") { dismiss() }.disabled(busy) } }
         }.tint(Color(red:1,green:0.32,blue:0.42))
+        .sheet(isPresented:Binding(get:{package != nil},set:{if !$0 {package = nil}})) { if let package { NativeFileShare(url:package) } }
     }
     private func prepare() {
-        guard let selected else { return }; busy = true; error = nil
-        let source = folder
+        busy = true; error = nil
+        let source = folder, environment = include ? selected : nil
+        let name = ExportArchive.safeName(LibraryNames.read(source,fallback:source.lastPathComponent))
         DispatchQueue.global(qos:.userInitiated).async {
             do {
                 let fm = FileManager.default
                 let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
                 try fm.createDirectory(at:root,withIntermediateDirectories:true)
-                let target = root.appendingPathComponent(source.lastPathComponent)
-                try fm.copyItem(at:source,to:target)
-                let env = target.appendingPathComponent("Environment"); try fm.createDirectory(at:env,withIntermediateDirectories:true); for name in ["Environment.hdr","hdri.json","display_name.txt"] { let file = selected.appendingPathComponent(name); if fm.fileExists(atPath:file.path) { try fm.copyItem(at:file,to:env.appendingPathComponent(name)) } }
+                let target = root.appendingPathComponent(name).appendingPathExtension("zip")
+                var files: [(URL,String)] = []
+                if let enumerator = fm.enumerator(at:source,includingPropertiesForKeys:[.isRegularFileKey]) {
+                    for case let file as URL in enumerator {
+                        if try file.resourceValues(forKeys:[.isRegularFileKey]).isRegularFile == true {
+                            let relative = String(file.path.dropFirst(source.path.count+1))
+                            if !relative.hasPrefix("Environment/") { files.append((file,relative)) }
+                        }
+                    }
+                }
+                if let environment {
+                    for name in ["Environment.hdr","hdri.json","display_name.txt"] {
+                        let file = environment.appendingPathComponent(name)
+                        if fm.fileExists(atPath:file.path) { files.append((file,"Environment/"+name)) }
+                    }
+                }
+                try ExportArchive.zip(files,to:target)
                 DispatchQueue.main.async { package = target; busy = false }
             } catch { let message = error.localizedDescription; DispatchQueue.main.async { self.error = message; busy = false } }
         }
