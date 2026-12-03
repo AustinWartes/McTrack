@@ -79,12 +79,12 @@ struct HDRViewer: View {
                 VStack {
                     ZStack {
                         Text(LibraryNames.read(folder,fallback:"Environment HDRI")).font(.headline).lineLimit(1)
-                            .padding(.horizontal,18).padding(.vertical,10).background { Capsule().fill(.ultraThinMaterial).opacity(0.35) }.background(.black.opacity(0.10),in:Capsule())
+                            .padding(.horizontal,18).padding(.vertical,10).background { Capsule().fill(.ultraThinMaterial).overlay { Capsule().fill(.black.opacity(0.10)) } }
                             .overlay(Capsule().strokeBorder(.white.opacity(0.35),lineWidth:0.7))
                             .padding(.horizontal,54)
                         HStack {
                             Button(action:close) { Image(systemName:"chevron.left").frame(width:44,height:44) }
-                                .background { Circle().fill(.ultraThinMaterial).opacity(0.35) }.background(.black.opacity(0.10),in:Circle())
+                                .background { Circle().fill(.ultraThinMaterial).overlay { Circle().fill(.black.opacity(0.10)) } }
                                 .overlay(Circle().strokeBorder(.white.opacity(0.35),lineWidth:0.7))
                             Spacer()
                         }
@@ -94,7 +94,7 @@ struct HDRViewer: View {
                         HStack(spacing:18) { motionControls; exposureControls }
                         VStack(spacing:8) { motionControls; exposureControls }
                     }.frame(maxWidth: geo.size.width > geo.size.height ? 520 : .infinity)
-                        .padding(12).background { RoundedRectangle(cornerRadius:20).fill(.ultraThinMaterial).opacity(0.35) }.background(.black.opacity(0.10),in:RoundedRectangle(cornerRadius:20))
+                        .padding(12).background { RoundedRectangle(cornerRadius:20).fill(.ultraThinMaterial).overlay { RoundedRectangle(cornerRadius:20).fill(.black.opacity(0.10)) } }
                         .overlay(RoundedRectangle(cornerRadius:20).strokeBorder(.white.opacity(0.35),lineWidth:0.7))
                 }.foregroundStyle(.white).padding(.horizontal,12).padding(.vertical,4)
             }.onChange(of:geo.size) { _ in reset += 1 }

@@ -202,6 +202,7 @@ enum HDRBake {
         }
         var missing = 0
         var panorama = [SIMD3<Float>](repeating: .zero, count: w*h)
+        var broad = [SIMD3<Float>](repeating:.zero,count:w*h)
         var valid = [Bool](repeating: false, count: w*h)
         progress(0.08, "Projecting panorama")
         for y in 0..<h {
@@ -213,6 +214,7 @@ enum HDRBake {
                 var sum = SIMD3<Float>.zero, total: Float = 0
                 var best = SIMD3<Float>.zero, bestWeight: Float = 0
                 var secondWeight: Float = 0
+                var broadSum = SIMD3<Float>.zero; var broadTotal:Float = 0
                 
                 for i in shots.indices {
                     let s = shots[i], q = simd_mul(views[i], d)
@@ -229,8 +231,8 @@ enum HDRBake {
                     let feather: Float = min(Float(1), (edge / shortSide) * Float(8))
                     let z2: Float = z * z
                     let z4: Float = z2 * z2
-                    let central = z4 * z4 * z4
-                    let weight: Float = feather * feather * central * central * central * central
+                    let central = z4 * z4
+                    let weight: Float = feather * feather * central * central * central
                     let ix = Int(u), iy = Int(v), fx = u-Float(ix), fy = v-Float(iy)
                     func pixel(_ xx: Int,_ yy: Int) -> SIMD3<Float> { let j = (yy*s.w+xx)*3; return SIMD3(s.rgb[j],s.rgb[j+1],s.rgb[j+2]) }
                     let wx: Float = 1.0 - fx
@@ -245,6 +247,8 @@ enum HDRBake {
                     let bottomWeighted: SIMD3<Float> = bottom * fy
                     let p: SIMD3<Float> = (topWeighted + bottomWeighted) * gains[i]
                     let contribution: SIMD3<Float> = p * weight
+                    let bw = feather * feather * z4 * z4
+                    broadSum += p*bw; broadTotal += bw
                     sum += contribution
                     total += weight
                     if weight > bestWeight { secondWeight = bestWeight; bestWeight = weight; best = p }
@@ -256,11 +260,39 @@ enum HDRBake {
                 let disagreement = simd_length(average-best)/max(0.025,simd_length(best))
                 let confidence = max(0,min(1,(1-secondWeight/max(bestWeight,1e-20))*3))
                 let detail = max(0,min(1,(disagreement-0.025)*5))
-                let mix = confidence*confidence*(3-2*confidence)*detail*0.85
+                let mix = confidence*confidence*(3-2*confidence)*detail*0.35
                 panorama[y*w+x] = average*(1-mix)+best*mix
+                broad[y*w+x] = broadSum/max(broadTotal,1e-20)
                 valid[y*w+x] = true
             }
         }
+        progress(0.75, "Balancing broad lighting and fine detail")
+        let block = 32, cw = w/block, ch = h/block
+        var delta = [SIMD3<Float>](repeating:.zero,count:cw*ch)
+        var counts = [Float](repeating:0,count:cw*ch)
+        for y in 0..<h { for x in 0..<w where valid[y*w+x] {
+            let i=y*w+x, j=(y/block)*cw+x/block
+            delta[j] += broad[i]-panorama[i]; counts[j]+=1
+        }}
+        broad.removeAll()
+        for i in delta.indices { delta[i] /= max(1,counts[i]) }
+        for _ in 0..<3 {
+            let old=delta
+            for y in 0..<ch { for x in 0..<cw {
+                var v=SIMD3<Float>.zero; var total:Float=0
+                for dy in -1...1 { for dx in -1...1 { let j=min(ch-1,max(0,y+dy))*cw+(x+dx+cw)%cw; if counts[j]>0 { v+=old[j];total+=1 } }}
+                delta[y*cw+x]=v/max(1,total)
+            }}
+        }
+        for y in 0..<h { for x in 0..<w where valid[y*w+x] {
+            let u=Float(x)/Float(block)-0.5, v=Float(y)/Float(block)-0.5
+            let ix=Int(floor(u)),iy=Int(floor(v)),fx=u-Float(ix),fy=v-Float(iy)
+            func at(_ a:Int,_ b:Int)->SIMD3<Float> { delta[min(ch-1,max(0,b))*cw+(a+cw)%cw] }
+            let a=at(ix,iy)*(1-fx)+at(ix+1,iy)*fx
+            let b=at(ix,iy+1)*(1-fx)+at(ix+1,iy+1)*fx
+            let i=y*w+x
+            panorama[i]=simd_max(.zero,panorama[i]+a*(1-fy)+b*fy)
+        }}
         progress(0.76, "Filling coverage gaps")
         // Pull-push pyramid: average only known radiance, then interpolate missing pixels.
         var levels = [(w,h,panorama,valid)]
@@ -548,7 +580,7 @@ private final class HDRController: NSObject, ObservableObject, ARSessionDelegate
     private func bake() {
         stop(); busy = true; message = "Building 4K HDR panorama…"; let captured = shots; let sunDirection = sun; let savedFolder = sourceFolder
         DispatchQueue.global(qos:.userInitiated).async { [weak self] in
-            do { let root = FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("HDRI",isDirectory:true); let folder = savedFolder ?? root.appendingPathComponent(UUID().uuidString,isDirectory:true); try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true); let url = folder.appendingPathComponent("Environment.hdr"); let missing = try HDRBake.write(captured,to:url) { value, stage in DispatchQueue.main.async { self?.bakeProgress = value; self?.message = stage } }; var meta: [String:Any] = ["uncoveredFraction":missing,"radiance":"approximate processed ARKit exposure brackets","width":4096,"height":2048]; if let s = sunDirection { meta["sunDirectionARKit"] = [s.x,s.y,s.z] }; try JSONSerialization.data(withJSONObject:meta,options:.prettyPrinted).write(to:folder.appendingPathComponent("hdri.json")); DispatchQueue.main.async { self?.output = url; self?.busy = false; self?.message = String(format:"Finished • %.1f%% uncovered",missing*100) } } catch { DispatchQueue.main.async { self?.busy = false; self?.message = error.localizedDescription } }
+            do { let root = FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("HDRI",isDirectory:true); let folder = savedFolder ?? root.appendingPathComponent(UUID().uuidString,isDirectory:true); try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true); let url = folder.appendingPathComponent("Environment.hdr"); let rebuilt = HDRBracket.rebuild(folder,fallback:captured) { value, stage in DispatchQueue.main.async { self?.bakeProgress = value; self?.message = stage } }; let missing = try HDRBake.write(rebuilt,to:url) { value, stage in DispatchQueue.main.async { self?.bakeProgress = 0.25+0.75*value; self?.message = stage } }; var meta: [String:Any] = ["uncoveredFraction":missing,"radiance":"approximate processed ARKit exposure brackets","width":4096,"height":2048]; if let s = sunDirection { meta["sunDirectionARKit"] = [s.x,s.y,s.z] }; try JSONSerialization.data(withJSONObject:meta,options:.prettyPrinted).write(to:folder.appendingPathComponent("hdri.json")); DispatchQueue.main.async { self?.output = url; self?.busy = false; self?.message = String(format:"Finished • %.1f%% uncovered",missing*100) } } catch { DispatchQueue.main.async { self?.busy = false; self?.message = error.localizedDescription } }
         }
     }
 }

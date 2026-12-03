@@ -190,17 +190,18 @@ struct CaptureLibrary: View {
         rebuildResult = nil; rebuilding = true; rebuildProgress = 0; rebuildStage = "Loading source images"; UIApplication.shared.isIdleTimerDisabled = true
         DispatchQueue.global(qos:.userInitiated).async {
             do {
-                let shots = try HDRArchive.load(folder)
+                let original = try HDRArchive.load(folder)
+                let shots = HDRBracket.rebuild(folder,fallback:original) { value, stage in DispatchQueue.main.async { rebuildProgress = value; rebuildStage = stage } }
                 guard shots.count == 22 else { throw NSError(domain:"McTrack Sources",code:4,userInfo:[NSLocalizedDescriptionKey:"Expected 22 source images, found \(shots.count). "]) }
                 let start = Date()
                 let url = folder.appendingPathComponent("Environment.hdr")
                 let oldHash = SHA256.hash(data:try Data(contentsOf:url,options:.mappedIfSafe))
-                let missing = try HDRBake.write(shots,to:url) { value, stage in DispatchQueue.main.async { rebuildProgress = value; rebuildStage = stage } }
+                let missing = try HDRBake.write(shots,to:url) { value, stage in DispatchQueue.main.async { rebuildProgress = 0.25+0.75*value; rebuildStage = stage } }
                 let newHash = SHA256.hash(data:try Data(contentsOf:url,options:.mappedIfSafe))
                 let changed = oldHash != newHash
                 let elapsed = Date().timeIntervalSince(start)
-                let result = String(format:"22 source images • %.1f seconds\n%@\n%.2f%% gap-filled • Stitcher 1.4.1",elapsed,changed ? "HDRI replaced: image bytes changed." : "Reconstruction succeeded: image bytes identical.",missing*100)
-                let report: [String:Any] = ["algorithm":"1.4.1","sourceCount":shots.count,"seconds":elapsed,"changed":changed,"uncoveredFraction":missing,"sha256":newHash.map { String(format:"%02x",Int($0)) }.joined(),"date":ISO8601DateFormatter().string(from:Date())]
+                let result = String(format:"22 source images • %.1f seconds\n%@\n%.2f%% gap-filled • Stitcher 1.4.4",elapsed,changed ? "HDRI replaced: image bytes changed." : "Reconstruction succeeded: image bytes identical.",missing*100)
+                let report: [String:Any] = ["algorithm":"1.4.4","sourceCount":shots.count,"seconds":elapsed,"changed":changed,"uncoveredFraction":missing,"sha256":newHash.map { String(format:"%02x",Int($0)) }.joined(),"date":ISO8601DateFormatter().string(from:Date())]
                 if let data = try? JSONSerialization.data(withJSONObject:report,options:.prettyPrinted) { try? data.write(to:folder.appendingPathComponent("reprocess.json"),options:.atomic) }
                 DispatchQueue.main.async { rebuildProgress = 1; rebuildStage = "Finished"; revision += 1; rebuildResult = result; UIApplication.shared.isIdleTimerDisabled = false }
             } catch { DispatchQueue.main.async { rebuildStage = "Failed"; rebuildResult = error.localizedDescription; UIApplication.shared.isIdleTimerDisabled = false } }
