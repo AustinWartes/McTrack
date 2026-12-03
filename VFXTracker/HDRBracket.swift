@@ -25,12 +25,13 @@ enum HDRBracket {
         guard bytes.count==w*h*4 else { throw CocoaError(.fileReadCorruptFile) }
         return Sample(shot:HDRShot(pose:pose,k:intr,w:w,h:h,rgb:[],depth:HDRDepth.load(base)),bytes:bytes,ratio:r.floatValue)
     }
-    static func merge(_ samples:[Sample]) -> HDRShot {
+    static func merge(_ samples:[Sample], useDepth:Bool = true) -> HDRShot {
         let ref=samples[0], s=ref.shot, w=s.w,h=s.h
         let lut:[Float]=(0...255).map { n in let v=Float(n)/255; return v<=0.04045 ? v/12.92 : pow((v+0.055)/1.055,2.4) }
         var sum=[Float](repeating:0,count:w*h*3)
         var weights=[Float](repeating:0,count:w*h), fallback=sum
         var shortest=[Float](repeating:.infinity,count:w*h)
+        var shortestClipped=[Bool](repeating:false,count:w*h)
         for (index,other) in samples.enumerated() {
             let t=simd_mul(simd_inverse(other.shot.pose),s.pose), k=other.shot.k
             func project(_ x:Float,_ y:Float,_ depth:Float=0) -> SIMD2<Float>? {
@@ -62,7 +63,9 @@ enum HDRBracket {
                     }
                     var best:Float = -1; var shift=SIMD2<Float>.zero
                     // Inverse-depth hypotheses explicitly use the measured translation.
-                    for inv:Float in [0,0.25,0.5,1,2,3] {
+                    var hypotheses:[Float] = [0,0.25,0.5,1,2,3]
+                    if useDepth, let d=s.depth?.sample(Float(x),Float(y),w,h) { hypotheses.append(1/d) }
+                    for inv in hypotheses {
                         guard let p=project(Float(x),Float(y),inv) else { continue }
                         let base=p-center
                         for dy in stride(from:-12,through:12,by:4) { for dx in stride(from:-12,through:12,by:4) {
@@ -70,7 +73,7 @@ enum HDRBracket {
                         }}
                     }
                     let coarse=shift
-                    for dy in -2...2 { for dx in -2...2 { let v=coarse+SIMD2(Float(dx),Float(dy)); let c=score(v); if c>best { best=c;shift=v } }}
+                    for dy in -2...2 { for dx in -2...2 { let v=coarse+SIMD2(Float(dx),Float(dy)); let c=score(v); if simd_length(v)<=40 && c>best { best=c;shift=v } }}
                     if best>0.88 && best>score(.zero)+0.035 { offsets[gy*n+gx]=shift;confidence[gy*n+gx]=best }
                 }}
                 for gy in 0..<n { for gx in 0..<n {
@@ -80,8 +83,8 @@ enum HDRBracket {
                 }}
             }
             for y in 0..<h { for x in 0..<w {
-                let measured = s.depth?.sample(Float(x),Float(y),w,h)
-                guard var p=project(Float(x),Float(y),measured.map { 1/$0 } ?? 0) else { continue }; if measured == nil { p+=warp.sample(Float(x),Float(y),w,h) }
+                guard var p=project(Float(x),Float(y)) else { continue }
+                p+=warp.sample(Float(x),Float(y),w,h)
                 guard p.x>=0,p.y>=0,p.x<=Float(other.shot.w-1),p.y<=Float(other.shot.h-1) else { continue }
                 let j=(Int(p.y.rounded())*other.shot.w+Int(p.x.rounded()))*4, i=(y*w+x)*3
                 let rj=(y*w+x)*4
@@ -91,7 +94,7 @@ enum HDRBracket {
                 let refPeak=Float(max(ref.bytes[rj],max(ref.bytes[rj+1],ref.bytes[rj+2])))/255
                 // One weight for the entire RGB triplet. Prefer unclipped samples.
                 let pixel=y*w+x
-                if other.ratio < shortest[pixel] { shortest[pixel]=other.ratio; for c in 0..<3 { fallback[i+c]=rgb[c] } }
+                if other.ratio < shortest[pixel] { shortest[pixel]=other.ratio; shortestClipped[pixel]=peak >= 0.98; for c in 0..<3 { fallback[i+c]=rgb[c] } }
                 guard peak < 0.98 else { continue }
                 var weight=max(Float(0.000001),min(1,peak*8)*min(1,max(0,0.98-peak)*12))
                 if index != 0 && refPeak>0.08 && refPeak<0.92 && peak>0.04 && peak<0.96 {
@@ -102,14 +105,14 @@ enum HDRBracket {
 
             }}
         }
-        for pixel in weights.indices { for c in 0..<3 { let i=pixel*3+c; sum[i] = weights[pixel]>0 ? sum[i]/weights[pixel] : fallback[i] } }
+        for pixel in weights.indices { for c in 0..<3 { let i=pixel*3+c; sum[i] = weights[pixel]>0 && !shortestClipped[pixel] ? sum[i]/weights[pixel] : fallback[i] } }
         return HDRShot(pose:s.pose,k:s.k,w:w,h:h,rgb:sum,depth:s.depth)
     }
-    static func rebuild(_ folder:URL, fallback:[HDRShot], progress:(Double,String)->Void) -> (shots:[HDRShot], warning:String?) {
+    static func rebuild(_ folder:URL, fallback:[HDRShot], useDepth:Bool = true, progress:(Double,String)->Void) -> (shots:[HDRShot], warning:String?) {
         var result:[HDRShot]=[]
         for id in 0..<22 {
             progress(Double(id)/22*0.25,"Aligning exposure brackets \(id+1)/22")
-            do { let samples=try (0..<5).map { try read(folder,id,$0) }; result.append(merge(samples)) } catch { return (fallback,"Original bracket \(id+1) unreadable; used retained merged images: \(error.localizedDescription)") }
+            do { let samples=try (0..<5).map { try read(folder,id,$0) }; result.append(merge(samples,useDepth:useDepth)) } catch { return (fallback,"Original bracket \(id+1) unreadable; used retained merged images: \(error.localizedDescription)") }
         }
         return (result,nil)
     }

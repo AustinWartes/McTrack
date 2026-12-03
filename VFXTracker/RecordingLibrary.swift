@@ -41,6 +41,7 @@ struct CaptureLibrary: View {
     @State private var hdrExport: URL?
     @State private var rebuilding = false
     @State private var pendingRebuild: URL?
+    @State private var rebuildUseDepth = true
     @State private var rebuildProgress = 0.0
     @State private var rebuildStage = ""
     private let coral = Color(red:1,green:0.32,blue:0.42)
@@ -122,10 +123,12 @@ struct CaptureLibrary: View {
                         Text("Reprocess HDRI?").font(.title2.weight(.semibold))
                         Text(title(folder)).font(.headline).lineLimit(1)
                         Text("Reconstruct this environment using the latest stitching algorithm.").foregroundStyle(.secondary)
+                        Toggle("Depth-assisted alignment",isOn:$rebuildUseDepth).tint(coral)
+                        Text("Off uses photographic alignment only. Older captures automatically use photographic alignment.").font(.caption).foregroundStyle(.secondary)
                         Text("Your existing HDRI is kept until reconstruction succeeds.").font(.caption).foregroundStyle(.secondary)
                         HStack(spacing:12) {
                             Button { pendingRebuild = nil } label: { Text("Cancel").frame(maxWidth:.infinity).padding(12).background(.white.opacity(0.08),in:RoundedRectangle(cornerRadius:12)) }
-                            Button { pendingRebuild = nil; reprocess(folder) } label: { Text("Reprocess").fontWeight(.semibold).frame(maxWidth:.infinity).padding(12).background(coral,in:RoundedRectangle(cornerRadius:12)).foregroundStyle(.white) }
+                            Button { pendingRebuild = nil; reprocess(folder,useDepth:rebuildUseDepth) } label: { Text("Reprocess").fontWeight(.semibold).frame(maxWidth:.infinity).padding(12).background(coral,in:RoundedRectangle(cornerRadius:12)).foregroundStyle(.white) }
                         }.buttonStyle(.plain)
                     }.multilineTextAlignment(.center).padding(24).frame(maxWidth:360)
                         .background(charcoal,in:RoundedRectangle(cornerRadius:24))
@@ -158,23 +161,23 @@ struct CaptureLibrary: View {
             } else { hdrExport = url }
         } catch { self.error = error.localizedDescription }
     }
-    private func reprocess(_ folder: URL) {
+    private func reprocess(_ folder: URL, useDepth:Bool) {
         rebuildResult = nil; rebuilding = true; rebuildProgress = 0; rebuildStage = "Loading source images"; UIApplication.shared.isIdleTimerDisabled = true
         DispatchQueue.global(qos:.userInitiated).async {
             do {
                 let start = Date()
                 let original = try HDRArchive.load(folder)
-                let rebuilt = HDRBracket.rebuild(folder,fallback:original) { value, stage in DispatchQueue.main.async { rebuildProgress = value; rebuildStage = stage } }
+                let rebuilt = HDRBracket.rebuild(folder,fallback:original,useDepth:useDepth) { value, stage in DispatchQueue.main.async { rebuildProgress = value; rebuildStage = stage } }
                 let shots = rebuilt.shots
                 guard shots.count == 22 else { throw NSError(domain:"McTrack Sources",code:4,userInfo:[NSLocalizedDescriptionKey:"Expected 22 source images, found \(shots.count). "]) }
                 let url = folder.appendingPathComponent("Environment.hdr")
                 let oldHash = SHA256.hash(data:try Data(contentsOf:url,options:.mappedIfSafe))
-                let missing = try HDRBake.write(shots,to:url) { value, stage in DispatchQueue.main.async { rebuildProgress = 0.25+0.75*value; rebuildStage = stage } }
+                let missing = try HDRBake.write(shots,to:url,useDepth:useDepth) { value, stage in DispatchQueue.main.async { rebuildProgress = 0.25+0.75*value; rebuildStage = stage } }
                 let newHash = SHA256.hash(data:try Data(contentsOf:url,options:.mappedIfSafe))
                 let changed = oldHash != newHash
                 let elapsed = Date().timeIntervalSince(start)
-                let result = String(format:"22 source images • %.1f seconds\n%@\n%.2f%% gap-filled • Stitcher 1.5.0",elapsed,changed ? "HDRI replaced: image bytes changed." : "Reconstruction succeeded: image bytes identical.",missing*100) + "\n" + (rebuilt.warning ?? "Original exposure brackets reconstructed.")
-                let report: [String:Any] = ["algorithm":"1.5.0","fallback":rebuilt.warning ?? "None","sourceCount":shots.count,"seconds":elapsed,"changed":changed,"uncoveredFraction":missing,"sha256":newHash.map { String(format:"%02x",Int($0)) }.joined(),"date":ISO8601DateFormatter().string(from:Date())]
+                let result = String(format:"22 source images • %.1f seconds\n%@\n%.2f%% gap-filled • Stitcher 1.5.1",elapsed,changed ? "HDRI replaced: image bytes changed." : "Reconstruction succeeded: image bytes identical.",missing*100) + "\n" + (rebuilt.warning ?? "Original exposure brackets reconstructed.")
+                let report: [String:Any] = ["algorithm":"1.5.1","depthRequested":useDepth,"fallback":rebuilt.warning ?? "None","sourceCount":shots.count,"seconds":elapsed,"changed":changed,"uncoveredFraction":missing,"sha256":newHash.map { String(format:"%02x",Int($0)) }.joined(),"date":ISO8601DateFormatter().string(from:Date())]
                 if let data = try? JSONSerialization.data(withJSONObject:report,options:.prettyPrinted) { try? data.write(to:folder.appendingPathComponent("reprocess.json"),options:.atomic) }
                 DispatchQueue.main.async { rebuildProgress = 1; rebuildStage = "Finished"; revision += 1; rebuildResult = result; UIApplication.shared.isIdleTimerDisabled = false }
             } catch { DispatchQueue.main.async { rebuildStage = "Failed"; rebuildResult = error.localizedDescription; UIApplication.shared.isIdleTimerDisabled = false } }

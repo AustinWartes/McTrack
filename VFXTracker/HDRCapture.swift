@@ -81,7 +81,7 @@ enum HDRBake {
             return a*(1-fy)+b*fy
         }
     }
-    static func refinedViews(_ shots: [HDRShot]) -> ([simd_float4x4],[LocalWarp]) {
+    static func refinedViews(_ shots: [HDRShot], useDepth:Bool = true) -> ([simd_float4x4],[LocalWarp]) {
         let views = shots.map { simd_inverse($0.pose) }
         var edges: [(Int,Int,SIMD3<Float>)] = []
         var pairs: [(Int,Int,SIMD2<Float>,SIMD2<Float>)] = []
@@ -125,6 +125,24 @@ enum HDRBake {
                 for dy in stride(from:-15,through:15,by:3) { for dx in stride(from:-15,through:15,by:3) {
                     let v = score(dx,dy); if v > best { second = best; best = v; bx=dx; by=dy } else { second=max(second,v) }
                 } }
+                // Depth proposes a candidate; only image correlation can accept it.
+                if useDepth, let distance=a.depth?.sample(Float(x),Float(y),a.w,a.h) {
+                    var r=ray(a,Float(x),Float(y)); r.w=1/distance
+                    let q=simd_mul(t,r)
+                    if q.z < -0.1 {
+                        let mid=patch[12]
+                        let du=b.k.columns.0.x*q.x/(-q.z)+b.k.columns.2.x-Float(mid.0)
+                        let dv=b.k.columns.2.y-b.k.columns.1.y*q.y/(-q.z)-Float(mid.1)
+                        if du.isFinite,dv.isFinite,abs(du)<12,abs(dv)<12 {
+                            let px=Int(du.rounded()),py=Int(dv.rounded())
+                            // Avoid duplicate coarse-grid candidates in the ambiguity test.
+                            if px % 3 != 0 || py % 3 != 0 {
+                                let v=score(px,py)
+                                if v>best+0.04 { second=best;best=v;bx=px;by=py }
+                            }
+                        }
+                    }
+                }
                 guard best > 0.85, best-second > 0.035, abs(bx)<15, abs(by)<15 else { continue }
                 let mid = patch[12]
                 let r1 = world(a,Float(x),Float(y)), r2 = world(b,Float(mid.0+bx),Float(mid.1+by))
@@ -189,16 +207,13 @@ enum HDRBake {
         }
         return (refined,warps)
     }
-    static func write(_ shots: [HDRShot], to url: URL, progress: (Double, String) -> Void) throws -> Double {
+    static func write(_ shots: [HDRShot], to url: URL, useDepth:Bool = true, progress: (Double, String) -> Void) throws -> Double {
         let w = 4096, h = 2048
         var data = Data("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y \(h) +X \(w)\n".utf8)
         progress(0, "Matching overlapping image features")
-        let (views, warps) = refinedViews(shots)
+        let (views, warps) = refinedViews(shots,useDepth:useDepth)
         progress(0.04, "Matching overlap brightness and color")
         let gains = overlapGains(shots, views)
-        let center = shots.map { SIMD3<Float>($0.pose.columns.3.x,$0.pose.columns.3.y,$0.pose.columns.3.z) }.reduce(.zero,+)/Float(max(1,shots.count))
-        let depthViews = shots.map { simd_inverse($0.pose) }
-        let depthOrigins = depthViews.map { simd_mul($0,SIMD4<Float>(center.x,center.y,center.z,1)) }
         let fullTurn: Double = 2.0 * Double.pi
         let longitude: [Double] = (0..<w).map { x -> Double in
             let fraction: Double = (Double(x) + 0.5) / Double(w)
@@ -227,28 +242,7 @@ enum HDRBake {
                     var u = s.k.columns.0.x*q.x/z+s.k.columns.2.x
                     var v = s.k.columns.2.y-s.k.columns.1.y*q.y/z
                     if u < 1 || v < 1 || u >= Float(s.w-2) || v >= Float(s.h-2) { continue }
-                    var depthUsed = false
-                    if let depth=s.depth {
-                        let ray=simd_mul(depthViews[i],d), origin=depthOrigins[i]
-                        if ray.z < -0.01 {
-                            var du=s.k.columns.0.x*ray.x/(-ray.z)+s.k.columns.2.x
-                            var dv=s.k.columns.2.y-s.k.columns.1.y*ray.y/(-ray.z)
-                            var previous: Float? = nil
-                            for _ in 0..<4 {
-                                guard let distance=depth.sample(du,dv,s.w,s.h) else { depthUsed=false; break }
-                                let t=(-distance-origin.z)/ray.z
-                                guard t>0.15 else { depthUsed=false; break }
-                                let point=origin+ray*t
-                                let nu=s.k.columns.0.x*point.x/(-point.z)+s.k.columns.2.x
-                                let nv=s.k.columns.2.y-s.k.columns.1.y*point.y/(-point.z)
-                                depthUsed = previous.map { abs($0-distance)<max(0.04,distance*0.05) } ?? false
-                                depthUsed = depthUsed && simd_length(SIMD2(nu-du,nv-dv))<2
-                                du=nu; dv=nv; previous=distance
-                            }
-                            if depthUsed { u=du; v=dv }
-                        }
-                    }
-                    if !depthUsed { let shift=warps[i].sample(u,v,s.w,s.h); u+=shift.x; v+=shift.y }
+                    let shift=warps[i].sample(u,v,s.w,s.h); u+=shift.x; v+=shift.y
                     if u < 1 || v < 1 || u >= Float(s.w-2) || v >= Float(s.h-2) { continue }
                     let edge = min(min(u,Float(s.w-1)-u),min(v,Float(s.h-1)-v))
                     let shortSide: Float = Float(min(s.w, s.h))
@@ -318,7 +312,7 @@ enum HDRBake {
             let b=at(ix,iy+1)*(1-fx)+at(ix+1,iy+1)*fx
             let i=y*w+x
             let peak = max(panorama[i].x,max(panorama[i].y,panorama[i].z))
-            let gain = exp((a*(1-fy)+b*fy).x / max(1,peak))
+            let gain = exp((a*(1-fy)+b*fy).x / max(1,peak*peak))
             panorama[i] *= gain
         }}
         progress(0.76, "Filling coverage gaps")
