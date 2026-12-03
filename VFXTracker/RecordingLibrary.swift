@@ -2,6 +2,7 @@ import SwiftUI
 import AVKit
 import AVFoundation
 import simd
+import CryptoKit
 
 enum LibraryNames {
     static func read(_ folder: URL, fallback: String) -> String {
@@ -27,6 +28,8 @@ struct CaptureLibrary: View {
     var showTabs = true
     @State private var hdr = false
     @State private var playback: URL?
+    @State private var hdrPreview: URL?
+    @State private var rebuildResult: String?
     @State private var export: URL?
     @State private var rename: URL?
     @State private var name = ""
@@ -50,7 +53,9 @@ struct CaptureLibrary: View {
     private func toggle(_ folder: URL) { if selection.contains(folder) { selection.remove(folder) } else { selection.insert(folder) } }
     var body: some View {
         NavigationStack {
-            if let folder = playback {
+            if let folder = hdrPreview {
+                HDRViewer(folder:folder,close:{ hdrPreview = nil }).toolbar(.hidden,for:.navigationBar)
+            } else if let folder = playback {
                 TakePlayback(folder:folder)
                     .toolbar(.visible,for:.navigationBar)
                     .toolbar {
@@ -96,6 +101,7 @@ struct CaptureLibrary: View {
         }
         .sheet(isPresented:Binding(get:{hdrExport != nil},set:{if !$0 {hdrExport = nil}})) { if let url = hdrExport { NativeFileShare(url:url) } }
         .sheet(isPresented:$rebuilding) { VStack(spacing:20) { Text("Reprocessing HDRI").font(.headline); ProgressView(value:rebuildProgress); Text(rebuildStage); Text("Keep McTrack open until finished.").font(.caption) }.padding(30).interactiveDismissDisabled() }
+        .alert("Reprocessing result",isPresented:Binding(get:{rebuildResult != nil},set:{if !$0 {rebuildResult = nil}})) { Button("OK") { rebuildResult = nil } } message: { Text(rebuildResult ?? "") }
         .alert("Library error",isPresented:Binding(get:{error != nil},set:{if !$0 {error = nil}})) { Button("OK") { error = nil } } message: { Text(error ?? "") }
         .confirmationDialog("Permanently delete selected captures?",isPresented:$confirmDelete,titleVisibility:.visible) {
             Button("Delete \(selection.count) items",role:.destructive) {
@@ -121,15 +127,25 @@ struct CaptureLibrary: View {
             do {
                 let shots = try HDRArchive.load(folder)
                 guard shots.count == 22 else { throw CocoaError(.fileReadCorruptFile) }
-                _ = try HDRBake.write(shots,to:folder.appendingPathComponent("Environment.hdr")) { value, stage in DispatchQueue.main.async { rebuildProgress = value; rebuildStage = stage } }
-                DispatchQueue.main.async { rebuilding = false; UIApplication.shared.isIdleTimerDisabled = false; revision += 1 }
+                let start = Date()
+                let url = folder.appendingPathComponent("Environment.hdr")
+                let oldHash = SHA256.hash(data:try Data(contentsOf:url,options:.mappedIfSafe))
+                let missing = try HDRBake.write(shots,to:url) { value, stage in DispatchQueue.main.async { rebuildProgress = value; rebuildStage = stage } }
+                let newHash = SHA256.hash(data:try Data(contentsOf:url,options:.mappedIfSafe))
+                let changed = oldHash != newHash
+                let elapsed = Date().timeIntervalSince(start)
+                let result = String(format:"22 source images • %.1f seconds\n%@\n%.2f%% gap-filled • Stitcher 1.3.7",elapsed,changed ? "HDRI replaced: image bytes changed." : "Reconstruction succeeded: image bytes identical.",missing*100)
+                let report: [String:Any] = ["algorithm":"1.3.7","sourceCount":shots.count,"seconds":elapsed,"changed":changed,"uncoveredFraction":missing,"sha256":newHash.map { String(format:"%02x",Int($0)) }.joined(),"date":ISO8601DateFormatter().string(from:Date())]
+                if let data = try? JSONSerialization.data(withJSONObject:report,options:.prettyPrinted) { try? data.write(to:folder.appendingPathComponent("reprocess.json"),options:.atomic) }
+                DispatchQueue.main.async { rebuildProgress = 1; rebuildStage = "Finished"; revision += 1 }
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.7) { rebuilding = false; UIApplication.shared.isIdleTimerDisabled = false; DispatchQueue.main.asyncAfter(deadline:.now()+0.4) { rebuildResult = result } }
             } catch { DispatchQueue.main.async { rebuilding = false; UIApplication.shared.isIdleTimerDisabled = false; self.error = error.localizedDescription } }
         }
     }
     private func row(_ folder: URL) -> some View {
         HStack(spacing:12) {
             Button {
-                if selecting { toggle(folder) } else if !hdr { playback = folder }
+                if selecting { toggle(folder) } else if hdr { hdrPreview = folder } else { playback = folder }
             } label: {
                 HStack(spacing:12) {
                     if selecting { Image(systemName:selection.contains(folder) ? "checkmark.circle.fill" : "circle").foregroundStyle(coral) }
