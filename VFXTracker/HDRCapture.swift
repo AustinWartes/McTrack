@@ -67,9 +67,23 @@ enum HDRBake {
     }
     // Match textured patches in the ARKit-predicted overlap. Estimate bounded
     // world-space rotation corrections; reject ambiguous or inconsistent matches.
-    static func refinedViews(_ shots: [HDRShot]) -> [simd_float4x4] {
+    struct LocalWarp {
+        static let size = 12
+        var offsets = [SIMD2<Float>](repeating:.zero,count:size*size)
+        func sample(_ u:Float,_ v:Float,_ w:Int,_ h:Int) -> SIMD2<Float> {
+            let x = max(0,min(Float(Self.size-1),u/Float(w-1)*Float(Self.size-1)))
+            let y = max(0,min(Float(Self.size-1),v/Float(h-1)*Float(Self.size-1)))
+            let ix = min(Self.size-2,Int(x)), iy = min(Self.size-2,Int(y))
+            let fx = x-Float(ix), fy = y-Float(iy), n = Self.size
+            let a = offsets[iy*n+ix]*(1-fx)+offsets[iy*n+ix+1]*fx
+            let b = offsets[(iy+1)*n+ix]*(1-fx)+offsets[(iy+1)*n+ix+1]*fx
+            return a*(1-fy)+b*fy
+        }
+    }
+    static func refinedViews(_ shots: [HDRShot]) -> ([simd_float4x4],[LocalWarp]) {
         let views = shots.map { simd_inverse($0.pose) }
         var edges: [(Int,Int,SIMD3<Float>)] = []
+        var pairs: [(Int,Int,SIMD2<Float>,SIMD2<Float>)] = []
         func lum(_ s: HDRShot,_ x:Int,_ y:Int) -> Float {
             let i = (y*s.w+x)*3
             return log(0.01 + max(0,0.2126*s.rgb[i]+0.7152*s.rgb[i+1]+0.0722*s.rgb[i+2]))
@@ -83,6 +97,7 @@ enum HDRBake {
         for i in shots.indices { for j in shots.indices where j > i {
             let a = shots[i], b = shots[j], t = simd_mul(views[j],a.pose)
             var matches: [SIMD3<Float>] = []
+            var points: [(SIMD2<Float>,SIMD2<Float>)] = []
             for y in stride(from:24,to:a.h-24,by:40) { for x in stride(from:24,to:a.w-24,by:40) {
                 var patch:[(Int,Int,Float)] = []
                 var ok = true
@@ -113,12 +128,17 @@ enum HDRBake {
                 let mid = patch[12]
                 let r1 = world(a,Float(x),Float(y)), r2 = world(b,Float(mid.0+bx),Float(mid.1+by))
                 matches.append(simd_cross(r2,r1))
+                points.append((SIMD2<Float>(Float(x),Float(y)),SIMD2<Float>(Float(mid.0+bx),Float(mid.1+by))))
             } }
             guard matches.count >= 6 else { continue }
             var median = SIMD3<Float>.zero
             for c in 0..<3 { let v = matches.map { $0[c] }.sorted(); median[c] = v[v.count/2] }
             let inliers = matches.filter { simd_length($0-median)<0.009 }
-            if inliers.count >= 6 && inliers.count*2 >= matches.count && simd_length(median)<0.035 { edges.append((i,j,median)) }
+            if inliers.count >= 6 && inliers.count*2 >= matches.count && simd_length(median)<0.035 { edges.append((i,j,median))
+                for k in matches.indices where simd_length(matches[k]-median)<0.009 {
+                    pairs.append((i,j,points[k].0,points[k].1))
+                }
+            }
         } }
         var corrections = [SIMD3<Float>](repeating:.zero,count:shots.count)
         for _ in 0..<40 {
@@ -126,19 +146,53 @@ enum HDRBake {
             for (i,j,d) in edges { sums[i] += corrections[j]-d; sums[j] += corrections[i]+d; weights[i]+=1; weights[j]+=1 }
             for i in corrections.indices { corrections[i] = corrections[i]*0.5 + sums[i]/weights[i]*0.5 }
         }
-        return shots.indices.map { i in
+        let refined: [simd_float4x4] = shots.indices.map { i in
             let c = corrections[i], length = simd_length(c)
             if length < 0.00001 { return views[i] }
             let q = simd_quatf(angle:min(length,0.025),axis:c/length)
             let rotation = simd_float4x4(q)
             return simd_inverse(simd_mul(rotation,shots[i].pose))
         }
+        // Split remaining correspondence error between both images, in their own pixel coordinates.
+        let poses = refined.map { simd_inverse($0) }
+        let n = LocalWarp.size
+        var sums = shots.map { _ in [SIMD2<Float>](repeating:.zero,count:n*n) }
+        var weights = shots.map { _ in [Float](repeating:0,count:n*n) }
+        func project(_ from:Int,_ to:Int,_ p:SIMD2<Float>) -> SIMD2<Float>? {
+            let q = simd_mul(refined[to],simd_mul(poses[from],ray(shots[from],p.x,p.y)))
+            guard q.z < -0.1 else { return nil }
+            let k = shots[to].k
+            return SIMD2<Float>(k.columns.0.x*q.x/(-q.z)+k.columns.2.x,k.columns.2.y-k.columns.1.y*q.y/(-q.z))
+        }
+        func add(_ i:Int,_ p:SIMD2<Float>,_ residual:SIMD2<Float>) {
+            guard simd_length(residual)<18 else { return }
+            let gx = p.x/Float(shots[i].w-1)*Float(n-1), gy = p.y/Float(shots[i].h-1)*Float(n-1)
+            for y in max(0,Int(gy)-2)...min(n-1,Int(gy)+2) {
+                for x in max(0,Int(gx)-2)...min(n-1,Int(gx)+2) {
+                    let dx = Float(x)-gx, dy = Float(y)-gy
+                    let weight = exp(-(dx*dx+dy*dy)/1.5)
+                    sums[i][y*n+x] += residual*weight*0.5
+                    weights[i][y*n+x] += weight
+                }
+            }
+        }
+        for (i,j,a,b) in pairs {
+            if let pb = project(i,j,a), let pa = project(j,i,b) {
+                add(i,a,a-pa); add(j,b,b-pb)
+            }
+        }
+        let warps = shots.indices.map { i -> LocalWarp in
+            var warp = LocalWarp()
+            for k in 0..<n*n { warp.offsets[k] = sums[i][k]/(weights[i][k]+1.5) }
+            return warp
+        }
+        return (refined,warps)
     }
     static func write(_ shots: [HDRShot], to url: URL, progress: (Double, String) -> Void) throws -> Double {
         let w = 4096, h = 2048
         var data = Data("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y \(h) +X \(w)\n".utf8)
         progress(0, "Matching overlapping image features")
-        let views = refinedViews(shots)
+        let (views, warps) = refinedViews(shots)
         progress(0.04, "Matching overlap brightness and color")
         let gains = overlapGains(shots, views)
         let fullTurn: Double = 2.0 * Double.pi
@@ -157,20 +211,26 @@ enum HDRBake {
                 let a = longitude[x]
                 let d = SIMD4<Float>(Float(cos(lat)*sin(a)), Float(sin(lat)), Float(-cos(lat)*cos(a)), 0)
                 var sum = SIMD3<Float>.zero, total: Float = 0
+                var best = SIMD3<Float>.zero, bestWeight: Float = 0
+                var secondWeight: Float = 0
                 
                 for i in shots.indices {
                     let s = shots[i], q = simd_mul(views[i], d)
                     let z = -q.z
                     if z <= 0.01 { continue }
-                    let u = s.k.columns.0.x*q.x/z+s.k.columns.2.x
-                    let v = s.k.columns.2.y-s.k.columns.1.y*q.y/z
+                    var u = s.k.columns.0.x*q.x/z+s.k.columns.2.x
+                    var v = s.k.columns.2.y-s.k.columns.1.y*q.y/z
+                    if u < 1 || v < 1 || u >= Float(s.w-2) || v >= Float(s.h-2) { continue }
+                    let shift = warps[i].sample(u,v,s.w,s.h)
+                    u += shift.x; v += shift.y
                     if u < 1 || v < 1 || u >= Float(s.w-2) || v >= Float(s.h-2) { continue }
                     let edge = min(min(u,Float(s.w-1)-u),min(v,Float(s.h-1)-v))
                     let shortSide: Float = Float(min(s.w, s.h))
                     let feather: Float = min(Float(1), (edge / shortSide) * Float(8))
                     let z2: Float = z * z
                     let z4: Float = z2 * z2
-                    let weight: Float = feather * feather * z4 * z4 * z4 * z4 * z4 * z4
+                    let central = z4 * z4 * z4
+                    let weight: Float = feather * feather * central * central * central * central
                     let ix = Int(u), iy = Int(v), fx = u-Float(ix), fy = v-Float(iy)
                     func pixel(_ xx: Int,_ yy: Int) -> SIMD3<Float> { let j = (yy*s.w+xx)*3; return SIMD3(s.rgb[j],s.rgb[j+1],s.rgb[j+2]) }
                     let wx: Float = 1.0 - fx
@@ -187,10 +247,17 @@ enum HDRBake {
                     let contribution: SIMD3<Float> = p * weight
                     sum += contribution
                     total += weight
+                    if weight > bestWeight { secondWeight = bestWeight; bestWeight = weight; best = p }
+                    else { secondWeight = max(secondWeight,weight) }
 
                 }
                 if total <= 0 { missing += 1; continue }
-                panorama[y*w+x] = sum/total
+                let average = sum/total
+                let disagreement = simd_length(average-best)/max(0.025,simd_length(best))
+                let confidence = max(0,min(1,(1-secondWeight/max(bestWeight,1e-20))*3))
+                let detail = max(0,min(1,(disagreement-0.025)*5))
+                let mix = confidence*confidence*(3-2*confidence)*detail*0.85
+                panorama[y*w+x] = average*(1-mix)+best*mix
                 valid[y*w+x] = true
             }
         }

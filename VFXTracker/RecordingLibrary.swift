@@ -112,10 +112,28 @@ struct CaptureLibrary: View {
                 } else { Text("Keep McTrack open until finished.").font(.caption) }
             }.padding(30).tint(coral).interactiveDismissDisabled()
         }
-        .confirmationDialog("Reprocess this HDRI?",isPresented:Binding(get:{pendingRebuild != nil},set:{if !$0 {pendingRebuild = nil}}),titleVisibility:.visible) {
-            Button("Reprocess") { if let folder = pendingRebuild { pendingRebuild = nil; reprocess(folder) } }
-            Button("Cancel",role:.cancel) { pendingRebuild = nil }
-        } message: { Text("The existing HDRI is kept until reconstruction succeeds.") }
+        .overlay {
+            if let folder = pendingRebuild {
+                ZStack {
+                    Color.black.opacity(0.48).ignoresSafeArea().onTapGesture { pendingRebuild = nil }
+                    VStack(spacing:16) {
+                        Image(systemName:"arrow.clockwise").font(.system(size:28,weight:.medium)).foregroundStyle(coral)
+                            .frame(width:60,height:60).background(coral.opacity(0.12),in:Circle())
+                        Text("Reprocess HDRI?").font(.title2.weight(.semibold))
+                        Text(title(folder)).font(.headline).lineLimit(1)
+                        Text("Reconstruct this environment using the latest stitching algorithm.").foregroundStyle(.secondary)
+                        Text("Your existing HDRI is kept until reconstruction succeeds.").font(.caption).foregroundStyle(.secondary)
+                        HStack(spacing:12) {
+                            Button { pendingRebuild = nil } label: { Text("Cancel").frame(maxWidth:.infinity).padding(12).background(.white.opacity(0.08),in:RoundedRectangle(cornerRadius:12)) }
+                            Button { pendingRebuild = nil; reprocess(folder) } label: { Text("Reprocess").fontWeight(.semibold).frame(maxWidth:.infinity).padding(12).background(coral,in:RoundedRectangle(cornerRadius:12)).foregroundStyle(.white) }
+                        }.buttonStyle(.plain)
+                    }.multilineTextAlignment(.center).padding(24).frame(maxWidth:360)
+                        .background(charcoal,in:RoundedRectangle(cornerRadius:24))
+                        .overlay(RoundedRectangle(cornerRadius:24).strokeBorder(.white.opacity(0.15),lineWidth:1))
+                        .padding(16)
+                }
+            }
+        }
         .alert("Library error",isPresented:Binding(get:{error != nil},set:{if !$0 {error = nil}})) { Button("OK") { error = nil } } message: { Text(error ?? "") }
         .confirmationDialog("Permanently delete selected captures?",isPresented:$confirmDelete,titleVisibility:.visible) {
             Button("Delete \(selection.count) items",role:.destructive) {
@@ -148,8 +166,8 @@ struct CaptureLibrary: View {
                 let newHash = SHA256.hash(data:try Data(contentsOf:url,options:.mappedIfSafe))
                 let changed = oldHash != newHash
                 let elapsed = Date().timeIntervalSince(start)
-                let result = String(format:"22 source images • %.1f seconds\n%@\n%.2f%% gap-filled • Stitcher 1.4.0",elapsed,changed ? "HDRI replaced: image bytes changed." : "Reconstruction succeeded: image bytes identical.",missing*100)
-                let report: [String:Any] = ["algorithm":"1.4.0","sourceCount":shots.count,"seconds":elapsed,"changed":changed,"uncoveredFraction":missing,"sha256":newHash.map { String(format:"%02x",Int($0)) }.joined(),"date":ISO8601DateFormatter().string(from:Date())]
+                let result = String(format:"22 source images • %.1f seconds\n%@\n%.2f%% gap-filled • Stitcher 1.4.1",elapsed,changed ? "HDRI replaced: image bytes changed." : "Reconstruction succeeded: image bytes identical.",missing*100)
+                let report: [String:Any] = ["algorithm":"1.4.1","sourceCount":shots.count,"seconds":elapsed,"changed":changed,"uncoveredFraction":missing,"sha256":newHash.map { String(format:"%02x",Int($0)) }.joined(),"date":ISO8601DateFormatter().string(from:Date())]
                 if let data = try? JSONSerialization.data(withJSONObject:report,options:.prettyPrinted) { try? data.write(to:folder.appendingPathComponent("reprocess.json"),options:.atomic) }
                 DispatchQueue.main.async { rebuildProgress = 1; rebuildStage = "Finished"; revision += 1; rebuildResult = result; UIApplication.shared.isIdleTimerDisabled = false }
             } catch { DispatchQueue.main.async { rebuildStage = "Failed"; rebuildResult = error.localizedDescription; UIApplication.shared.isIdleTimerDisabled = false } }
