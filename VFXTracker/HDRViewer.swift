@@ -78,10 +78,21 @@ struct HDRViewer: View {
                 if loading { ProgressView("Loading panorama…").padding().background(.ultraThinMaterial,in:RoundedRectangle(cornerRadius:12)) }
                 if let error { Text(error).padding() }
             }.frame(maxWidth:.infinity,maxHeight:.infinity)
-            HStack { Button { motion.toggle() } label: { Label(motion ? "Motion on" : "Motion off",systemImage:"gyroscope") }; Spacer(); Button { reset += 1 } label: { Label("Recenter",systemImage:"scope") } }.padding()
-            HStack { Text("Preview EV"); Slider(value:$ev,in:-4...4,step:0.5,onEditingChanged:{ editing in if !editing { load() } }); Text(String(format:"%+.1f",ev)).monospacedDigit() }.padding(.horizontal).padding(.bottom)
-            Text("Drag or rotate your phone • Preview tone mapping only").font(.caption).foregroundStyle(.secondary).padding(.bottom,10)
+            ViewThatFits(in:.horizontal) {
+                HStack(spacing:18) { motionControls; exposureControls }
+                VStack(spacing:8) { motionControls; exposureControls }
+            }.padding(.horizontal,16).padding(.vertical,8)
+
         }.background(Color(red:0.075,green:0.08,blue:0.095)).preferredColorScheme(.dark).onAppear { load() }.onDisappear { token = UUID() }
+    }
+    private var motionControls: some View {
+        HStack(spacing:16) {
+            Button { motion.toggle() } label: { Label(motion ? "Motion on" : "Motion off",systemImage:"gyroscope") }.fixedSize()
+            Button { reset += 1 } label: { Label("Recenter",systemImage:"scope") }.fixedSize()
+        }.font(.subheadline)
+    }
+    private var exposureControls: some View {
+        HStack { Text("EV"); Slider(value:$ev,in:-4...4,step:0.5,onEditingChanged:{ editing in if !editing { load() } }).frame(minWidth:100); Text(String(format:"%+.1f",ev)).monospacedDigit() }.font(.subheadline)
     }
     private func load() {
         let id = UUID(); token = id; loading = true; error = nil
@@ -104,9 +115,9 @@ private struct HDRSphereView: UIViewRepresentable {
         let material = SCNMaterial(); material.lightingModel = .constant; material.isDoubleSided = true; material.diffuse.contents = image; material.diffuse.wrapS = .repeat; sphere.materials = [material]
         c.material = material; c.lastImage = image
         let node = SCNNode(geometry:sphere); node.scale = SCNVector3(-1,1,1); scene.rootNode.addChildNode(node)
-        c.camera.camera = SCNCamera(); c.camera.camera?.fieldOfView = 75; c.camera.camera?.zNear = 0.01; c.camera.camera?.zFar = 30; scene.rootNode.addChildNode(c.camera); view.pointOfView = c.camera
+        c.camera.camera = SCNCamera(); c.camera.camera?.fieldOfView = 75; c.camera.camera?.projectionDirection = .vertical; c.camera.camera?.zNear = 0.01; c.camera.camera?.zFar = 30; scene.rootNode.addChildNode(c.camera); view.pointOfView = c.camera
         view.addGestureRecognizer(UIPanGestureRecognizer(target:c,action:#selector(Coordinator.pan(_:))))
-        c.setMotion(motion); return view
+        c.view = view; c.setMotion(motion); return view
     }
     func updateUIView(_ view: SCNView, context: Context) {
         let c = context.coordinator
@@ -117,6 +128,8 @@ private struct HDRSphereView: UIViewRepresentable {
     static func dismantleUIView(_ uiView: SCNView, coordinator: Coordinator) { coordinator.manager.stopDeviceMotionUpdates() }
     final class Coordinator: NSObject {
         let camera = SCNNode(); let manager = CMMotionManager()
+        weak var view: SCNView?
+        var orientation: UIInterfaceOrientation = .unknown
         var material: SCNMaterial?; var lastImage: UIImage?; var reset = 0
         var yaw: Float = 0, pitch: Float = 0
         var reference: simd_quatf?; var device = simd_quatf(angle:0,axis:SIMD3<Float>(0,1,0))
@@ -127,13 +140,26 @@ private struct HDRSphereView: UIViewRepresentable {
             manager.startDeviceMotionUpdates(using:.xArbitraryZVertical,to:.main) { [weak self] motion,_ in
                 guard let self, let q = motion?.attitude.quaternion else { return }
                 let current = simd_quatf(ix:Float(q.x),iy:Float(q.y),iz:Float(q.z),r:Float(q.w))
-                if self.reference == nil { self.reference = current * self.device.inverse }
-                if let reference = self.reference { self.device = reference.inverse * current; self.apply() }
+                let orientation = self.view?.window?.windowScene?.interfaceOrientation ?? .portrait
+                let angle: Float
+                switch orientation {
+                case .landscapeLeft: angle = .pi/2
+                case .landscapeRight: angle = -.pi/2
+                case .portraitUpsideDown: angle = .pi
+                default: angle = 0
+                }
+                let basis = simd_quatf(angle:angle,axis:SIMD3<Float>(0,0,1))
+                let screen = current * basis
+                if self.reference == nil || self.orientation != orientation {
+                    self.reference = screen * self.device.inverse
+                    self.orientation = orientation
+                }
+                if let reference = self.reference { self.device = reference.inverse * screen; self.apply() }
             }
         }
         @objc func pan(_ gesture: UIPanGestureRecognizer) {
             let delta = gesture.translation(in:gesture.view); gesture.setTranslation(.zero,in:gesture.view)
-            yaw -= Float(delta.x)*0.005; pitch = max(-1.55,min(1.55,pitch-Float(delta.y)*0.005)); apply()
+            yaw += Float(delta.x)*0.005; pitch = max(-1.55,min(1.55,pitch+Float(delta.y)*0.005)); apply()
         }
         func apply() {
             let a = simd_quatf(angle:yaw,axis:SIMD3<Float>(0,1,0)); let b = simd_quatf(angle:pitch,axis:SIMD3<Float>(1,0,0)); camera.simdOrientation = a*b*device

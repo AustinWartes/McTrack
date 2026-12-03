@@ -437,8 +437,13 @@ struct HDRCaptureView: View {
                 VStack(spacing:16) {
                     HStack { Button(action:close) { Image(systemName:"chevron.left") }; Spacer(); Text("Capture HDRI").font(.headline); Spacer() }
                     Text("Choose your lighting environment").font(.system(.title3,design:.rounded,weight:.semibold)).padding(.vertical,12)
-                    choice("Direct sunlight","Visible sun or direct sun rays","sun.max",true)
-                    choice("Indirect / artificial","Shade, overcast or indoor lights","cloud.sun",false)
+                    GeometryReader { geo in
+                        let layout = geo.size.width > geo.size.height * 1.35 ? AnyLayout(HStackLayout(spacing:16)) : AnyLayout(VStackLayout(spacing:16))
+                        layout {
+                            choice("Direct sunlight","Visible sun or direct sun rays","sun.max",true)
+                            choice("Indirect / artificial","Shade, overcast or indoor lights","cloud.sun",false)
+                        }
+                    }
                 }.padding(20).frame(maxWidth:.infinity,maxHeight:.infinity).background(Color(red:0.07,green:0.075,blue:0.09))
             } else {
                 GeometryReader { geo in

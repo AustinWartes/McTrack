@@ -100,8 +100,17 @@ struct CaptureLibrary: View {
             RenamePanel(title:hdr ? "Rename HDRI" : "Rename recording",name:$name,save:{ if let folder = rename { do { try LibraryNames.write(name,to:folder); revision += 1 } catch { self.error = error.localizedDescription } }; rename = nil },cancel:{rename = nil})
         }
         .sheet(isPresented:Binding(get:{hdrExport != nil},set:{if !$0 {hdrExport = nil}})) { if let url = hdrExport { NativeFileShare(url:url) } }
-        .sheet(isPresented:$rebuilding) { VStack(spacing:20) { Text("Reprocessing HDRI").font(.headline); ProgressView(value:rebuildProgress); Text(rebuildStage); Text("Keep McTrack open until finished.").font(.caption) }.padding(30).interactiveDismissDisabled() }
-        .alert("Reprocessing result",isPresented:Binding(get:{rebuildResult != nil},set:{if !$0 {rebuildResult = nil}})) { Button("OK") { rebuildResult = nil } } message: { Text(rebuildResult ?? "") }
+        .sheet(isPresented:$rebuilding) {
+            VStack(spacing:20) {
+                Text(rebuildResult == nil ? "Reprocessing HDRI" : "Reprocessing result").font(.headline)
+                ProgressView(value:rebuildProgress).tint(coral)
+                Text(rebuildStage).font(.subheadline)
+                if let result = rebuildResult {
+                    Text(result).font(.body).multilineTextAlignment(.center)
+                    Button("Done") { rebuilding = false; rebuildResult = nil }.buttonStyle(.borderedProminent)
+                } else { Text("Keep McTrack open until finished.").font(.caption) }
+            }.padding(30).tint(coral).interactiveDismissDisabled()
+        }
         .alert("Library error",isPresented:Binding(get:{error != nil},set:{if !$0 {error = nil}})) { Button("OK") { error = nil } } message: { Text(error ?? "") }
         .confirmationDialog("Permanently delete selected captures?",isPresented:$confirmDelete,titleVisibility:.visible) {
             Button("Delete \(selection.count) items",role:.destructive) {
@@ -122,7 +131,7 @@ struct CaptureLibrary: View {
         } catch { self.error = error.localizedDescription }
     }
     private func reprocess(_ folder: URL) {
-        rebuilding = true; rebuildProgress = 0; rebuildStage = "Loading source images"; UIApplication.shared.isIdleTimerDisabled = true
+        rebuildResult = nil; rebuilding = true; rebuildProgress = 0; rebuildStage = "Loading source images"; UIApplication.shared.isIdleTimerDisabled = true
         DispatchQueue.global(qos:.userInitiated).async {
             do {
                 let shots = try HDRArchive.load(folder)
@@ -137,9 +146,8 @@ struct CaptureLibrary: View {
                 let result = String(format:"22 source images • %.1f seconds\n%@\n%.2f%% gap-filled • Stitcher 1.3.7",elapsed,changed ? "HDRI replaced: image bytes changed." : "Reconstruction succeeded: image bytes identical.",missing*100)
                 let report: [String:Any] = ["algorithm":"1.3.7","sourceCount":shots.count,"seconds":elapsed,"changed":changed,"uncoveredFraction":missing,"sha256":newHash.map { String(format:"%02x",Int($0)) }.joined(),"date":ISO8601DateFormatter().string(from:Date())]
                 if let data = try? JSONSerialization.data(withJSONObject:report,options:.prettyPrinted) { try? data.write(to:folder.appendingPathComponent("reprocess.json"),options:.atomic) }
-                DispatchQueue.main.async { rebuildProgress = 1; rebuildStage = "Finished"; revision += 1 }
-                DispatchQueue.main.asyncAfter(deadline:.now()+0.7) { rebuilding = false; UIApplication.shared.isIdleTimerDisabled = false; DispatchQueue.main.asyncAfter(deadline:.now()+0.4) { rebuildResult = result } }
-            } catch { DispatchQueue.main.async { rebuilding = false; UIApplication.shared.isIdleTimerDisabled = false; self.error = error.localizedDescription } }
+                DispatchQueue.main.async { rebuildProgress = 1; rebuildStage = "Finished"; revision += 1; rebuildResult = result; UIApplication.shared.isIdleTimerDisabled = false }
+            } catch { DispatchQueue.main.async { rebuildStage = "Failed"; rebuildResult = error.localizedDescription; UIApplication.shared.isIdleTimerDisabled = false } }
         }
     }
     private func row(_ folder: URL) -> some View {
