@@ -24,8 +24,19 @@ enum ExportArchive {
         for (file,path) in files {
             let name = Data(path.utf8); guard name.count < 65535 else { throw CocoaError(.fileWriteInvalidFileName) }
             let offset = try checked(out.offset())
-            var header = u32(0x04034b50)+u16(20)+u16(0x0808)+u16(0)+u16(0)+u16(33)
-            header += u32(0)+u32(0)+u32(0)+u16(UInt16(name.count))+u16(0)+name
+            var header = Data()
+            header.append(u32(0x04034b50))
+            header.append(u16(20))
+            header.append(u16(0x0808))
+            header.append(u16(0))
+            header.append(u16(0))
+            header.append(u16(33))
+            header.append(u32(0))
+            header.append(u32(0))
+            header.append(u32(0))
+            header.append(u16(UInt16(name.count)))
+            header.append(u16(0))
+            header.append(name)
             try out.write(contentsOf:header)
             let input = try FileHandle(forReadingFrom:file); defer { try? input.close() }
             var crc = UInt32.max, size: UInt64 = 0
@@ -34,15 +45,46 @@ enum ExportArchive {
                 size += UInt64(chunk.count); _ = try checked(size); try out.write(contentsOf:chunk)
             }
             crc ^= UInt32.max; let n = try checked(size)
-            try out.write(contentsOf:u32(0x08074b50)+u32(crc)+u32(n)+u32(n))
-            var record = u32(0x02014b50)+u16(20)+u16(20)+u16(0x0808)+u16(0)+u16(0)+u16(33)
-            record += u32(crc)+u32(n)+u32(n)+u16(UInt16(name.count))+u16(0)+u16(0)+u16(0)+u16(0)+u32(0)+u32(offset)+name
+            var descriptor = Data()
+            descriptor.append(u32(0x08074b50))
+            descriptor.append(u32(crc))
+            descriptor.append(u32(n))
+            descriptor.append(u32(n))
+            try out.write(contentsOf:descriptor)
+            var record = Data()
+            record.append(u32(0x02014b50))
+            record.append(u16(20))
+            record.append(u16(20))
+            record.append(u16(0x0808))
+            record.append(u16(0))
+            record.append(u16(0))
+            record.append(u16(33))
+            record.append(u32(crc))
+            record.append(u32(n))
+            record.append(u32(n))
+            record.append(u16(UInt16(name.count)))
+            record.append(u16(0))
+            record.append(u16(0))
+            record.append(u16(0))
+            record.append(u16(0))
+            record.append(u32(0))
+            record.append(u32(offset))
+            record.append(name)
             central += record
         }
         let start = try checked(out.offset()); let length = try checked(UInt64(central.count)); guard files.count < 65535 else { throw CocoaError(.fileWriteUnknown) }
         try out.write(contentsOf:central)
         let count = UInt16(files.count)
-        try out.write(contentsOf:u32(0x06054b50)+u16(0)+u16(0)+u16(count)+u16(count)+u32(length)+u32(start)+u16(0))
+        var endRecord = Data()
+        endRecord.append(u32(0x06054b50))
+        endRecord.append(u16(0))
+        endRecord.append(u16(0))
+        endRecord.append(u16(count))
+        endRecord.append(u16(count))
+        endRecord.append(u32(length))
+        endRecord.append(u32(start))
+        endRecord.append(u16(0))
+        try out.write(contentsOf:endRecord)
         _ = try checked(out.offset())
     }
 }
