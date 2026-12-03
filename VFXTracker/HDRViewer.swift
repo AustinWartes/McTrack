@@ -79,13 +79,13 @@ struct HDRViewer: View {
                 VStack {
                     ZStack {
                         Text(LibraryNames.read(folder,fallback:"Environment HDRI")).font(.headline).lineLimit(1)
-                            .padding(.horizontal,18).padding(.vertical,10).background(.ultraThinMaterial,in:Capsule())
-                            .overlay(Capsule().strokeBorder(.white.opacity(0.28),lineWidth:0.7))
+                            .padding(.horizontal,18).padding(.vertical,10).background { Capsule().fill(.ultraThinMaterial).opacity(0.35) }.background(.black.opacity(0.10),in:Capsule())
+                            .overlay(Capsule().strokeBorder(.white.opacity(0.35),lineWidth:0.7))
                             .padding(.horizontal,54)
                         HStack {
                             Button(action:close) { Image(systemName:"chevron.left").frame(width:44,height:44) }
-                                .background(.ultraThinMaterial,in:Circle())
-                                .overlay(Circle().strokeBorder(.white.opacity(0.28),lineWidth:0.7))
+                                .background { Circle().fill(.ultraThinMaterial).opacity(0.35) }.background(.black.opacity(0.10),in:Circle())
+                                .overlay(Circle().strokeBorder(.white.opacity(0.35),lineWidth:0.7))
                             Spacer()
                         }
                     }
@@ -94,11 +94,11 @@ struct HDRViewer: View {
                         HStack(spacing:18) { motionControls; exposureControls }
                         VStack(spacing:8) { motionControls; exposureControls }
                     }.frame(maxWidth: geo.size.width > geo.size.height ? 520 : .infinity)
-                        .padding(12).background(.ultraThinMaterial,in:RoundedRectangle(cornerRadius:20))
-                        .overlay(RoundedRectangle(cornerRadius:20).strokeBorder(.white.opacity(0.28),lineWidth:0.7))
+                        .padding(12).background { RoundedRectangle(cornerRadius:20).fill(.ultraThinMaterial).opacity(0.35) }.background(.black.opacity(0.10),in:RoundedRectangle(cornerRadius:20))
+                        .overlay(RoundedRectangle(cornerRadius:20).strokeBorder(.white.opacity(0.35),lineWidth:0.7))
                 }.foregroundStyle(.white).padding(.horizontal,12).padding(.vertical,4)
             }.onChange(of:geo.size) { _ in reset += 1 }
-        }.environment(\.colorScheme,.light).onAppear { load() }.onDisappear { token = UUID() }
+        }.environment(\.colorScheme,.dark).onAppear { load() }.onDisappear { token = UUID() }
     }
     private var motionControls: some View {
         HStack(spacing:16) {
