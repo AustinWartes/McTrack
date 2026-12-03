@@ -81,28 +81,30 @@ enum HDRBracket {
                 guard var p=project(Float(x),Float(y)) else { continue }; p+=warp.sample(Float(x),Float(y),w,h)
                 guard p.x>=0,p.y>=0,p.x<Float(other.shot.w-1),p.y<Float(other.shot.h-1) else { continue }
                 let j=(Int(p.y.rounded())*other.shot.w+Int(p.x.rounded()))*4, i=(y*w+x)*3
-                for c in 0..<3 {
-                    let value=Int(other.bytes[j+c]), rv=Int(ref.bytes[(y*w+x)*4+c]); let v=Float(value)/255
-                    let radiance=lut[value]/other.ratio, reference=lut[rv]/ref.ratio
-                    var weight=max(Float(0.00001),1-abs(2*v-1))
-                    if index != 0 && rv>20 && rv<235 && value>12 && value<245 {
-                        let disagreement=abs(log((radiance+0.002)/(reference+0.002)))
-                        weight *= max(0.03,exp(-disagreement*disagreement*4))
-                    }
-                    sum[i+c]+=radiance*weight; weights[i+c]+=weight
+                let rj=(y*w+x)*4
+                let rgb=SIMD3<Float>(lut[Int(other.bytes[j])],lut[Int(other.bytes[j+1])],lut[Int(other.bytes[j+2])])/other.ratio
+                let reference=SIMD3<Float>(lut[Int(ref.bytes[rj])],lut[Int(ref.bytes[rj+1])],lut[Int(ref.bytes[rj+2])])/ref.ratio
+                let peak=Float(max(other.bytes[j],max(other.bytes[j+1],other.bytes[j+2])))/255
+                let refPeak=Float(max(ref.bytes[rj],max(ref.bytes[rj+1],ref.bytes[rj+2])))/255
+                // One weight for the entire RGB triplet. Prefer unclipped samples.
+                var weight=max(Float(0.000001),min(1,peak*8)*min(1,max(0,0.98-peak)*12))
+                if index != 0 && refPeak>0.08 && refPeak<0.92 && peak>0.04 && peak<0.96 {
+                    let disagreement=abs(log((simd_length(rgb)+0.002)/(simd_length(reference)+0.002)))
+                    weight *= max(0.025,exp(-disagreement*disagreement*4))
                 }
+                for c in 0..<3 { sum[i+c]+=rgb[c]*weight; weights[i+c]+=weight }
+
             }}
         }
         for i in sum.indices { sum[i]/=max(weights[i],0.00001) }
         return HDRShot(pose:s.pose,k:s.k,w:w,h:h,rgb:sum)
     }
-    static func rebuild(_ folder:URL, fallback:[HDRShot], progress:(Double,String)->Void) -> [HDRShot] {
+    static func rebuild(_ folder:URL, fallback:[HDRShot], progress:(Double,String)->Void) -> (shots:[HDRShot], warning:String?) {
         var result:[HDRShot]=[]
         for id in 0..<22 {
             progress(Double(id)/22*0.25,"Aligning exposure brackets \(id+1)/22")
-            guard let samples=try? (0..<5).map({try read(folder,id,$0)}),samples.count==5 else { return fallback }
-            result.append(merge(samples))
+            do { let samples=try (0..<5).map { try read(folder,id,$0) }; result.append(merge(samples)) } catch { return (fallback,"Original bracket \(id+1) unreadable; used retained merged images: \(error.localizedDescription)") }
         }
-        return result
+        return (result,nil)
     }
 }

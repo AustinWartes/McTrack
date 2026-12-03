@@ -5,6 +5,15 @@ import UIKit
 
 // Merged linear radiance plus original processed exposure samples are retained.
 enum HDRArchive {
+    static func captureDate(_ folder:URL) -> Date {
+        if let data=try? Data(contentsOf:folder.appendingPathComponent("hdri.json")), let obj=(try? JSONSerialization.jsonObject(with:data)) as? [String:Any], let value=obj["captureDate"] as? String, let date=ISO8601DateFormatter().date(from:value) { return date }
+        return (try? folder.resourceValues(forKeys:[.creationDateKey]).creationDate) ?? .distantPast
+    }
+    static func newer(_ a:URL,_ b:URL) -> Bool {
+        let x=captureDate(a), y=captureDate(b)
+        return x == y ? a.path > b.path : x > y
+    }
+
     static func matrix(_ m: simd_float4x4) -> [Float] { (0..<4).flatMap { c in (0..<4).map { r in m[c][r] } } }
     static func matrix(_ m: simd_float3x3) -> [Float] { (0..<3).flatMap { c in (0..<3).map { r in m[c][r] } } }
     static func save(_ s: HDRShot, folder: URL, id: Int) throws {
@@ -21,7 +30,7 @@ enum HDRArchive {
         }
     }
     static func load(_ folder: URL) throws -> [HDRShot] {
-        let files = try FileManager.default.contentsOfDirectory(at:folder.appendingPathComponent("Sources"),includingPropertiesForKeys:nil).filter { $0.lastPathComponent.hasPrefix("merged-") && $0.pathExtension == "json" }.sorted { $0.path < $1.path }
+        let files = try FileManager.default.contentsOfDirectory(at:folder.appendingPathComponent("Sources"),includingPropertiesForKeys:nil).filter { $0.lastPathComponent.hasPrefix("merged-") && $0.pathExtension == "json" }.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
         return try files.map { url in
             guard let d = try JSONSerialization.jsonObject(with:Data(contentsOf:url)) as? [String:Any], let w = d["width"] as? Int, let h = d["height"] as? Int, let pn = d["pose"] as? [NSNumber], let kn = d["intrinsics"] as? [NSNumber], pn.count == 16, kn.count == 9, w > 0, h > 0, w <= 4096, h <= 4096 else { throw NSError(domain:"McTrack Sources",code:1,userInfo:[NSLocalizedDescriptionKey:"Invalid source metadata: \(url.lastPathComponent)"]) }
             let p = pn.map { $0.floatValue }; let k = kn.map { $0.floatValue }

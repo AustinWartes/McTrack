@@ -272,7 +272,9 @@ enum HDRBake {
         var counts = [Float](repeating:0,count:cw*ch)
         for y in 0..<h { for x in 0..<w where valid[y*w+x] {
             let i=y*w+x, j=(y/block)*cw+x/block
-            delta[j] += broad[i]-panorama[i]; counts[j]+=1
+            let l = simd_length(panorama[i]); let r = simd_length(broad[i])
+            let gain = max(Float(-0.35),min(Float(0.35),log((r+0.002)/(l+0.002))))
+            delta[j] += SIMD3<Float>(repeating:gain); counts[j]+=1
         }}
         broad.removeAll()
         for i in delta.indices { delta[i] /= max(1,counts[i]) }
@@ -291,7 +293,8 @@ enum HDRBake {
             let a=at(ix,iy)*(1-fx)+at(ix+1,iy)*fx
             let b=at(ix,iy+1)*(1-fx)+at(ix+1,iy+1)*fx
             let i=y*w+x
-            panorama[i]=simd_max(.zero,panorama[i]+a*(1-fy)+b*fy)
+            let gain = exp((a*(1-fy)+b*fy).x)
+            panorama[i] *= gain
         }}
         progress(0.76, "Filling coverage gaps")
         // Pull-push pyramid: average only known radiance, then interpolate missing pixels.
@@ -580,7 +583,7 @@ private final class HDRController: NSObject, ObservableObject, ARSessionDelegate
     private func bake() {
         stop(); busy = true; message = "Building 4K HDR panorama…"; let captured = shots; let sunDirection = sun; let savedFolder = sourceFolder
         DispatchQueue.global(qos:.userInitiated).async { [weak self] in
-            do { let root = FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("HDRI",isDirectory:true); let folder = savedFolder ?? root.appendingPathComponent(UUID().uuidString,isDirectory:true); try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true); let url = folder.appendingPathComponent("Environment.hdr"); let rebuilt = HDRBracket.rebuild(folder,fallback:captured) { value, stage in DispatchQueue.main.async { self?.bakeProgress = value; self?.message = stage } }; let missing = try HDRBake.write(rebuilt,to:url) { value, stage in DispatchQueue.main.async { self?.bakeProgress = 0.25+0.75*value; self?.message = stage } }; var meta: [String:Any] = ["uncoveredFraction":missing,"radiance":"approximate processed ARKit exposure brackets","width":4096,"height":2048]; if let s = sunDirection { meta["sunDirectionARKit"] = [s.x,s.y,s.z] }; try JSONSerialization.data(withJSONObject:meta,options:.prettyPrinted).write(to:folder.appendingPathComponent("hdri.json")); DispatchQueue.main.async { self?.output = url; self?.busy = false; self?.message = String(format:"Finished • %.1f%% uncovered",missing*100) } } catch { DispatchQueue.main.async { self?.busy = false; self?.message = error.localizedDescription } }
+            do { let root = FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("HDRI",isDirectory:true); let folder = savedFolder ?? root.appendingPathComponent(UUID().uuidString,isDirectory:true); try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true); let url = folder.appendingPathComponent("Environment.hdr"); let rebuilt = HDRBracket.rebuild(folder,fallback:captured) { value, stage in DispatchQueue.main.async { self?.bakeProgress = value; self?.message = stage } }; let missing = try HDRBake.write(rebuilt.shots,to:url) { value, stage in DispatchQueue.main.async { self?.bakeProgress = 0.25+0.75*value; self?.message = stage } }; var meta: [String:Any] = ["uncoveredFraction":missing,"radiance":"approximate processed ARKit exposure brackets","width":4096,"height":2048,"captureDate":ISO8601DateFormatter().string(from:Date()),"reconstructionWarning":rebuilt.warning ?? "None"]; if let s = sunDirection { meta["sunDirectionARKit"] = [s.x,s.y,s.z] }; try JSONSerialization.data(withJSONObject:meta,options:.prettyPrinted).write(to:folder.appendingPathComponent("hdri.json")); DispatchQueue.main.async { self?.output = url; self?.busy = false; self?.message = rebuilt.warning ?? String(format:"Finished • %.1f%% uncovered",missing*100) } } catch { DispatchQueue.main.async { self?.busy = false; self?.message = error.localizedDescription } }
         }
     }
 }
@@ -620,7 +623,7 @@ struct HDRCaptureView: View {
             } else {
                 GeometryReader { geo in
                     ZStack {
-                        HDRPreview(session:model.session)
+                        if model.count < 22 { HDRPreview(session:model.session) } else { Color(red:0.07,green:0.075,blue:0.09).ignoresSafeArea() }
                         
                         if model.started && model.count < 22 {
                             ForEach(model.dots) { dot in
@@ -638,8 +641,9 @@ struct HDRCaptureView: View {
                             }
                         } else if model.direct && model.sun == nil { Circle().stroke(coral,lineWidth:2).frame(width:76,height:76) }
                         VStack(spacing:12) {
-                            HStack { Button(action:close) { Image(systemName:"chevron.left").padding(10).background(.black.opacity(0.5),in:Circle()) }.disabled(model.count == 22 && (model.busy || model.output != nil)); Spacer(); Text("Capture HDRI").font(.headline); Spacer() }.padding()
+                            HStack { Button(action:close) { Image(systemName:"chevron.left").padding(10).background(.black.opacity(0.5),in:Circle()) }.disabled(model.count == 22 && (model.busy || model.output != nil)); Spacer(); Text(model.count == 22 ? "Reconstructing HDRI" : "Capture HDRI").font(.headline); Spacer() }.padding()
                             Spacer()
+                            if model.count == 22 { Image(systemName: model.output != nil ? "checkmark.circle" : "globe").font(.system(size:54,weight:.light)).foregroundStyle(coral) }
                             VStack(spacing:10) {
                                 Text(model.message).font(.system(.subheadline,design:.rounded,weight:.medium))
                                 if !model.direction.isEmpty && model.count < 22 { Text("For better results, " + model.direction.lowercased()).font(.caption.weight(.semibold)).foregroundStyle(coral) }
@@ -652,7 +656,8 @@ struct HDRCaptureView: View {
                                     if model.output != nil { Button("Name HDRI") { naming = true }.buttonStyle(.borderedProminent); Text("Saved to HDRI Library").font(.caption) }
                                     else if model.count == 22 && model.busy { ProgressView(value:model.bakeProgress).tint(coral); Text("\(Int(model.bakeProgress*100))% · Keep McTrack open until finished.").font(.caption) }
                                 }
-                            }.padding().frame(maxWidth:.infinity).background(.ultraThinMaterial,in:RoundedRectangle(cornerRadius:18)).padding()
+                            }.padding().frame(maxWidth: model.count == 22 ? 460 : .infinity).background(.ultraThinMaterial,in:RoundedRectangle(cornerRadius:18)).padding()
+                            if model.count == 22 { Spacer() }
                         }
                     }.onAppear { model.viewport = geo.size; model.run(); UIApplication.shared.isIdleTimerDisabled = true }.onChange(of:geo.size) { size in model.viewport = size }.onDisappear { model.stop(); UIApplication.shared.isIdleTimerDisabled = false }
                 }
@@ -693,7 +698,7 @@ struct HDRLibraryView: View {
     @State private var error: String?
     private var files: [URL] {
         let root = FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("HDRI")
-        return ((try? FileManager.default.contentsOfDirectory(at:root,includingPropertiesForKeys:nil)) ?? []).map { $0.appendingPathComponent("Environment.hdr") }.filter { FileManager.default.fileExists(atPath:$0.path) }.sorted { $0.path > $1.path }
+        return ((try? FileManager.default.contentsOfDirectory(at:root,includingPropertiesForKeys:nil)) ?? []).map { $0.appendingPathComponent("Environment.hdr") }.filter { FileManager.default.fileExists(atPath:$0.path) }.sorted { HDRArchive.newer($0.deletingLastPathComponent(),$1.deletingLastPathComponent()) }
     }
     var body: some View {
         NavigationStack {

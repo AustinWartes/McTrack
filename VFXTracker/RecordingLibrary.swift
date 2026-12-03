@@ -49,7 +49,7 @@ struct CaptureLibrary: View {
     private var folders: [URL] {
         if !hdr { return store.takes }
         let root = FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("HDRI")
-        return ((try? FileManager.default.contentsOfDirectory(at:root,includingPropertiesForKeys:nil)) ?? []).filter { FileManager.default.fileExists(atPath:$0.appendingPathComponent("Environment.hdr").path) }.sorted { $0.path > $1.path }
+        return ((try? FileManager.default.contentsOfDirectory(at:root,includingPropertiesForKeys:nil)) ?? []).filter { FileManager.default.fileExists(atPath:$0.appendingPathComponent("Environment.hdr").path) }.sorted { HDRArchive.newer($0,$1) }
     }
     private func title(_ folder: URL) -> String { LibraryNames.read(folder,fallback:hdr ? "Environment HDRI" : folder.lastPathComponent) }
     private func toggle(_ folder: URL) { if selection.contains(folder) { selection.remove(folder) } else { selection.insert(folder) } }
@@ -190,18 +190,19 @@ struct CaptureLibrary: View {
         rebuildResult = nil; rebuilding = true; rebuildProgress = 0; rebuildStage = "Loading source images"; UIApplication.shared.isIdleTimerDisabled = true
         DispatchQueue.global(qos:.userInitiated).async {
             do {
-                let original = try HDRArchive.load(folder)
-                let shots = HDRBracket.rebuild(folder,fallback:original) { value, stage in DispatchQueue.main.async { rebuildProgress = value; rebuildStage = stage } }
-                guard shots.count == 22 else { throw NSError(domain:"McTrack Sources",code:4,userInfo:[NSLocalizedDescriptionKey:"Expected 22 source images, found \(shots.count). "]) }
                 let start = Date()
+                let original = try HDRArchive.load(folder)
+                let rebuilt = HDRBracket.rebuild(folder,fallback:original) { value, stage in DispatchQueue.main.async { rebuildProgress = value; rebuildStage = stage } }
+                let shots = rebuilt.shots
+                guard shots.count == 22 else { throw NSError(domain:"McTrack Sources",code:4,userInfo:[NSLocalizedDescriptionKey:"Expected 22 source images, found \(shots.count). "]) }
                 let url = folder.appendingPathComponent("Environment.hdr")
                 let oldHash = SHA256.hash(data:try Data(contentsOf:url,options:.mappedIfSafe))
                 let missing = try HDRBake.write(shots,to:url) { value, stage in DispatchQueue.main.async { rebuildProgress = 0.25+0.75*value; rebuildStage = stage } }
                 let newHash = SHA256.hash(data:try Data(contentsOf:url,options:.mappedIfSafe))
                 let changed = oldHash != newHash
                 let elapsed = Date().timeIntervalSince(start)
-                let result = String(format:"22 source images • %.1f seconds\n%@\n%.2f%% gap-filled • Stitcher 1.4.4",elapsed,changed ? "HDRI replaced: image bytes changed." : "Reconstruction succeeded: image bytes identical.",missing*100)
-                let report: [String:Any] = ["algorithm":"1.4.4","sourceCount":shots.count,"seconds":elapsed,"changed":changed,"uncoveredFraction":missing,"sha256":newHash.map { String(format:"%02x",Int($0)) }.joined(),"date":ISO8601DateFormatter().string(from:Date())]
+                let result = String(format:"22 source images • %.1f seconds\n%@\n%.2f%% gap-filled • Stitcher 1.4.5",elapsed,changed ? "HDRI replaced: image bytes changed." : "Reconstruction succeeded: image bytes identical.",missing*100) + "\n" + (rebuilt.warning ?? "Original exposure brackets reconstructed.")
+                let report: [String:Any] = ["algorithm":"1.4.5","fallback":rebuilt.warning ?? "None","sourceCount":shots.count,"seconds":elapsed,"changed":changed,"uncoveredFraction":missing,"sha256":newHash.map { String(format:"%02x",Int($0)) }.joined(),"date":ISO8601DateFormatter().string(from:Date())]
                 if let data = try? JSONSerialization.data(withJSONObject:report,options:.prettyPrinted) { try? data.write(to:folder.appendingPathComponent("reprocess.json"),options:.atomic) }
                 DispatchQueue.main.async { rebuildProgress = 1; rebuildStage = "Finished"; revision += 1; rebuildResult = result; UIApplication.shared.isIdleTimerDisabled = false }
             } catch { DispatchQueue.main.async { rebuildStage = "Failed"; rebuildResult = error.localizedDescription; UIApplication.shared.isIdleTimerDisabled = false } }
