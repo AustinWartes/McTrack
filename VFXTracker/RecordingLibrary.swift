@@ -176,8 +176,8 @@ struct CaptureLibrary: View {
                 let newHash = SHA256.hash(data:try Data(contentsOf:url,options:.mappedIfSafe))
                 let changed = oldHash != newHash
                 let elapsed = Date().timeIntervalSince(start)
-                let result = String(format:"22 source images • %.1f seconds\n%@\n%.2f%% gap-filled • Stitcher 1.5.1",elapsed,changed ? "HDRI replaced: image bytes changed." : "Reconstruction succeeded: image bytes identical.",missing*100) + "\n" + (rebuilt.warning ?? "Original exposure brackets reconstructed.")
-                let report: [String:Any] = ["algorithm":"1.5.1","depthRequested":useDepth,"fallback":rebuilt.warning ?? "None","sourceCount":shots.count,"seconds":elapsed,"changed":changed,"uncoveredFraction":missing,"sha256":newHash.map { String(format:"%02x",Int($0)) }.joined(),"date":ISO8601DateFormatter().string(from:Date())]
+                let result = String(format:"22 source images • %.1f seconds\n%@\n%.2f%% gap-filled • Stitcher 1.5.2",elapsed,changed ? "HDRI replaced: image bytes changed." : "Reconstruction succeeded: image bytes identical.",missing*100) + "\n" + (rebuilt.warning ?? "Original exposure brackets reconstructed.")
+                let report: [String:Any] = ["algorithm":"1.5.2","depthRequested":useDepth,"fallback":rebuilt.warning ?? "None","sourceCount":shots.count,"seconds":elapsed,"changed":changed,"uncoveredFraction":missing,"sha256":newHash.map { String(format:"%02x",Int($0)) }.joined(),"date":ISO8601DateFormatter().string(from:Date())]
                 if let data = try? JSONSerialization.data(withJSONObject:report,options:.prettyPrinted) { try? data.write(to:folder.appendingPathComponent("reprocess.json"),options:.atomic) }
                 DispatchQueue.main.async { rebuildProgress = 1; rebuildStage = "Finished"; revision += 1; rebuildResult = result; UIApplication.shared.isIdleTimerDisabled = false }
             } catch { DispatchQueue.main.async { rebuildStage = "Failed"; rebuildResult = error.localizedDescription; UIApplication.shared.isIdleTimerDisabled = false } }

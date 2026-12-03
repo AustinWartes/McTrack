@@ -219,102 +219,82 @@ enum HDRBake {
             let fraction: Double = (Double(x) + 0.5) / Double(w)
             return fraction * fullTurn - Double.pi
         }
-        var missing = 0
-        var panorama = [SIMD3<Float>](repeating: .zero, count: w*h)
-        var broad = [SIMD3<Float>](repeating:.zero,count:w*h)
-        var valid = [Bool](repeating: false, count: w*h)
-        progress(0.08, "Projecting panorama")
+        // A low-resolution seam graph chooses coherent source regions before full-resolution sampling.
+        func projected(_ i:Int,_ d:SIMD4<Float>) -> HDRSeams.Sample? {
+            let s = shots[i], q = simd_mul(views[i], d)
+            let z = -q.z
+            if z <= 0.01 { return nil }
+            var u = s.k.columns.0.x*q.x/z+s.k.columns.2.x
+            var v = s.k.columns.2.y-s.k.columns.1.y*q.y/z
+            if u < 1 || v < 1 || u >= Float(s.w-2) || v >= Float(s.h-2) { return nil }
+            let shift=warps[i].sample(u,v,s.w,s.h); u+=shift.x; v+=shift.y
+            if u < 1 || v < 1 || u >= Float(s.w-2) || v >= Float(s.h-2) { return nil }
+            let edge = min(min(u,Float(s.w-1)-u),min(v,Float(s.h-1)-v))
+            let shortSide: Float = Float(min(s.w, s.h))
+            let feather: Float = min(Float(1), (edge / shortSide) * Float(8))
+            let z2: Float = z * z
+            let z4: Float = z2 * z2
+            let central = z4 * z4
+            let weight: Float = feather * feather * central * central * central
+            let ix = Int(u), iy = Int(v), fx = u-Float(ix), fy = v-Float(iy)
+            func pixel(_ xx: Int,_ yy: Int) -> SIMD3<Float> { let j = (yy*s.w+xx)*3; return SIMD3(s.rgb[j],s.rgb[j+1],s.rgb[j+2]) }
+            let wx: Float = 1.0 - fx
+            let wy: Float = 1.0 - fy
+            let a0: SIMD3<Float> = pixel(ix, iy) * wx
+            let a1: SIMD3<Float> = pixel(ix + 1, iy) * fx
+            let b0: SIMD3<Float> = pixel(ix, iy + 1) * wx
+            let b1: SIMD3<Float> = pixel(ix + 1, iy + 1) * fx
+            let top: SIMD3<Float> = a0 + a1
+            let bottom: SIMD3<Float> = b0 + b1
+            let topWeighted: SIMD3<Float> = top * wy
+            let bottomWeighted: SIMD3<Float> = bottom * fy
+            let p: SIMD3<Float> = (topWeighted + bottomWeighted) * gains[i]
+            return HDRSeams.Sample(id:i,color:p,weight:weight)
+        }
+        func direction(_ x:Int,_ y:Int,_ width:Int,_ height:Int)->SIMD4<Float> {
+            let a=(Double(x)+0.5)/Double(width)*fullTurn-Double.pi
+            let lat=Double.pi/2-(Double(y)+0.5)/Double(height)*Double.pi
+            return SIMD4<Float>(Float(cos(lat)*sin(a)),Float(sin(lat)),Float(-cos(lat)*cos(a)),0)
+        }
+        progress(0.08,"Finding coherent image seams")
+        let seam = HDRSeams.build(count:shots.count) { x,y in
+            let d=direction(x,y,HDRSeams.width,HDRSeams.height)
+            return shots.indices.compactMap { projected($0,d) }
+        }
+        var missing=0
+        var panorama=[SIMD3<Float>](repeating:.zero,count:w*h)
+        var average=[SIMD3<Float>](repeating:.zero,count:w*h)
+        var valid=[Bool](repeating:false,count:w*h)
+        progress(0.18,"Projecting seam-selected panorama")
         for y in 0..<h {
-            let lat = Double.pi/2-(Double(y)+0.5)/Double(h)*Double.pi
-            if y % 32 == 0 { progress(0.08 + 0.67 * Double(y)/Double(h), "Projecting panorama") }
+            let lat=Double.pi/2-(Double(y)+0.5)/Double(h)*Double.pi
+            let cl=cos(lat), sl=sin(lat)
+            if y % 32 == 0 { progress(0.18+0.50*Double(y)/Double(h),"Projecting seam-selected panorama") }
             for x in 0..<w {
-                let a = longitude[x]
-                let d = SIMD4<Float>(Float(cos(lat)*sin(a)), Float(sin(lat)), Float(-cos(lat)*cos(a)), 0)
-                var sum = SIMD3<Float>.zero, total: Float = 0
-                var best = SIMD3<Float>.zero, bestWeight: Float = 0
-                var secondWeight: Float = 0
-                var broadSum = SIMD3<Float>.zero; var broadTotal:Float = 0
-                
+                let a=longitude[x]
+                let d=SIMD4<Float>(Float(cl*sin(a)),Float(sl),Float(-cl*cos(a)),0)
+                var sum=SIMD3<Float>.zero, selected=SIMD3<Float>.zero
+                var total:Float=0, selectedTotal:Float=0
+                let votes=seam.votes(x,y,w,h)
                 for i in shots.indices {
-                    let s = shots[i], q = simd_mul(views[i], d)
-                    let z = -q.z
-                    if z <= 0.01 { continue }
-                    var u = s.k.columns.0.x*q.x/z+s.k.columns.2.x
-                    var v = s.k.columns.2.y-s.k.columns.1.y*q.y/z
-                    if u < 1 || v < 1 || u >= Float(s.w-2) || v >= Float(s.h-2) { continue }
-                    let shift=warps[i].sample(u,v,s.w,s.h); u+=shift.x; v+=shift.y
-                    if u < 1 || v < 1 || u >= Float(s.w-2) || v >= Float(s.h-2) { continue }
-                    let edge = min(min(u,Float(s.w-1)-u),min(v,Float(s.h-1)-v))
-                    let shortSide: Float = Float(min(s.w, s.h))
-                    let feather: Float = min(Float(1), (edge / shortSide) * Float(8))
-                    let z2: Float = z * z
-                    let z4: Float = z2 * z2
-                    let central = z4 * z4
-                    let weight: Float = feather * feather * central * central * central
-                    let ix = Int(u), iy = Int(v), fx = u-Float(ix), fy = v-Float(iy)
-                    func pixel(_ xx: Int,_ yy: Int) -> SIMD3<Float> { let j = (yy*s.w+xx)*3; return SIMD3(s.rgb[j],s.rgb[j+1],s.rgb[j+2]) }
-                    let wx: Float = 1.0 - fx
-                    let wy: Float = 1.0 - fy
-                    let a0: SIMD3<Float> = pixel(ix, iy) * wx
-                    let a1: SIMD3<Float> = pixel(ix + 1, iy) * fx
-                    let b0: SIMD3<Float> = pixel(ix, iy + 1) * wx
-                    let b1: SIMD3<Float> = pixel(ix + 1, iy + 1) * fx
-                    let top: SIMD3<Float> = a0 + a1
-                    let bottom: SIMD3<Float> = b0 + b1
-                    let topWeighted: SIMD3<Float> = top * wy
-                    let bottomWeighted: SIMD3<Float> = bottom * fy
-                    let p: SIMD3<Float> = (topWeighted + bottomWeighted) * gains[i]
-                    let contribution: SIMD3<Float> = p * weight
-                    let bw = feather * feather * z4 * z4
-                    broadSum += p*bw; broadTotal += bw
-                    sum += contribution
-                    total += weight
-                    if weight > bestWeight { secondWeight = bestWeight; bestWeight = weight; best = p }
-                    else { secondWeight = max(secondWeight,weight) }
-
+                    guard let p=projected(i,d) else { continue }
+                    sum += p.color*p.weight; total += p.weight
+                    let vote=votes.weight(i)
+                    if vote>0 {
+                        let weight=vote*min(1,p.weight/0.00001)
+                        selected += p.color*weight; selectedTotal += weight
+                    }
                 }
-                if total <= 0 { missing += 1; continue }
-                let average = sum/total
-                let disagreement = simd_length(average-best)/max(0.025,simd_length(best))
-                let confidence = max(0,min(1,(1-secondWeight/max(bestWeight,1e-20))*3))
-                let detail = max(0,min(1,(disagreement-0.025)*5))
-                let mix = confidence*confidence*(3-2*confidence)*detail*0.35
-                panorama[y*w+x] = average*(1-mix)+best*mix
-                broad[y*w+x] = broadSum/max(broadTotal,1e-20)
-                valid[y*w+x] = true
+                let j=y*w+x
+                guard total>0 else { missing+=1; continue }
+                let base=sum/total
+                average[j]=base
+                panorama[j]=selectedTotal>0 ? selected/selectedTotal : base
+                valid[j]=true
             }
         }
-        progress(0.75, "Balancing broad lighting and fine detail")
-        let block = 32, cw = w/block, ch = h/block
-        var delta = [SIMD3<Float>](repeating:.zero,count:cw*ch)
-        var counts = [Float](repeating:0,count:cw*ch)
-        for y in 0..<h { for x in 0..<w where valid[y*w+x] {
-            let i=y*w+x, j=(y/block)*cw+x/block
-            let l = simd_length(panorama[i]); let r = simd_length(broad[i])
-            let gain = max(Float(-0.35),min(Float(0.35),log((r+0.002)/(l+0.002))))
-            delta[j] += SIMD3<Float>(repeating:gain); counts[j]+=1
-        }}
-        broad.removeAll()
-        for i in delta.indices { delta[i] /= max(1,counts[i]) }
-        for _ in 0..<3 {
-            let old=delta
-            for y in 0..<ch { for x in 0..<cw {
-                var v=SIMD3<Float>.zero; var total:Float=0
-                for dy in -1...1 { for dx in -1...1 { let j=min(ch-1,max(0,y+dy))*cw+(x+dx+cw)%cw; if counts[j]>0 { v+=old[j];total+=1 } }}
-                delta[y*cw+x]=v/max(1,total)
-            }}
-        }
-        for y in 0..<h { for x in 0..<w where valid[y*w+x] {
-            let u=Float(x)/Float(block)-0.5, v=Float(y)/Float(block)-0.5
-            let ix=Int(floor(u)),iy=Int(floor(v)),fx=u-Float(ix),fy=v-Float(iy)
-            func at(_ a:Int,_ b:Int)->SIMD3<Float> { delta[min(ch-1,max(0,b))*cw+(a+cw)%cw] }
-            let a=at(ix,iy)*(1-fx)+at(ix+1,iy)*fx
-            let b=at(ix,iy+1)*(1-fx)+at(ix+1,iy+1)*fx
-            let i=y*w+x
-            let peak = max(panorama[i].x,max(panorama[i].y,panorama[i].z))
-            let gain = exp((a*(1-fy)+b*fy).x / max(1,peak*peak))
-            panorama[i] *= gain
-        }}
+        progress(0.68,"Blending lighting across spatial scales")
+        HDRSeams.balance(&panorama,average:&average,valid:valid,w:w,h:h)
         progress(0.76, "Filling coverage gaps")
         // Pull-push pyramid: average only known radiance, then interpolate missing pixels.
         var levels = [(w,h,panorama,valid)]

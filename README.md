@@ -1,15 +1,13 @@
-# McTrack 1.5.1 — HDRI corrective release
+# McTrack 1.5.2 — Advanced stitching candidate
 
-Replace the repository contents with this distribution, preserving the hidden .git directory and any personal Git configuration. Commit and push using GitHub Desktop; download the unsigned IPA from GitHub Actions and install using Sideloadly.
+Replace repository contents, preserving .git and personal Git configuration. Build using the existing GitHub Actions workflow and install the unsigned IPA with Sideloadly.
 
-## HDRI changes
-- Removed direct per-pixel depth projection in both reconstruction stages. Depth now proposes bounded patch-match candidates; image correlation and smooth local warps determine the result.
-- Reprocess dialog offers depth-assisted alignment on/off. New captures default to depth assistance. Existing depthless captures remain supported.
-- Shortest-exposure clipping takes precedence over inconsistent longer exposures; broad lighting correction is attenuated further for high radiance.
-- Original source archives remain intact. No reconstruction ZIP exporter.
-- Blender 1.5.0 bundled unchanged; tracking and standard exports unchanged.
+## HDRI
+- Coarse spherical source-label optimization penalizes seams through conflicting image content and strong edges.
+- Narrow interpolated seam transitions retain coherent source regions.
+- Multiscale luminance balancing preserves RGB ratios and attenuates corrections to bright sources. Not a full per-source Laplacian pyramid compositor.
+- Existing exposure merging, depth-assisted alignment toggle, original archives and gap filling retained.
+- Blender 1.5.0 and tracking unchanged. Superseded panorama blending removed.
 
 ## Validation
-Swift syntax parsed on Linux; no iOS SDK or device runtime available. Full panorama quality and build remain unverified. Room Test 5 should be reprocessed with depth assistance off and on before a new capture. The true radiance of fully clipped sources cannot be recovered.
-
-Future Cinema work remains deferred: manual controls, native Log feasibility, framing guides, optional depth recording, LiDAR geometry and CG preview.
+Swift syntax parsing and standalone seam module type checking passed on Linux. Synthetic seam coverage, periodic interpolation, color-ratio and highlight preservation tests passed. Full Xcode build, actual panorama quality and runtime memory use remain unverified. Room Test 5 raw capture data was not available for offline comparison.
