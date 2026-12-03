@@ -35,6 +35,10 @@ struct CaptureLibrary: View {
     @State private var confirmDelete = false
     @State private var error: String?
     @State private var revision = 0
+    @State private var hdrExport: URL?
+    @State private var rebuilding = false
+    @State private var rebuildProgress = 0.0
+    @State private var rebuildStage = ""
     private let coral = Color(red:1,green:0.32,blue:0.42)
     private let charcoal = Color(red:0.075,green:0.08,blue:0.095)
     private var folders: [URL] {
@@ -87,11 +91,11 @@ struct CaptureLibrary: View {
         }.background(charcoal).tint(coral)
         .onAppear { store.refreshTakes() }
         .sheet(isPresented:Binding(get:{export != nil},set:{if !$0 {export = nil}})) { if let folder = export { TakeExportView(folder:folder) } }
-        .alert("Rename capture",isPresented:Binding(get:{rename != nil},set:{if !$0 {rename = nil}})) {
-            TextField("Name",text:$name)
-            Button("Save") { if let folder = rename { do { try LibraryNames.write(name,to:folder); revision += 1 } catch { self.error = error.localizedDescription } }; rename = nil }
-            Button("Cancel",role:.cancel) { rename = nil }
+        .sheet(isPresented:Binding(get:{rename != nil},set:{if !$0 {rename = nil}})) {
+            RenamePanel(title:hdr ? "Rename HDRI" : "Rename recording",name:$name,save:{ if let folder = rename { do { try LibraryNames.write(name,to:folder); revision += 1 } catch { self.error = error.localizedDescription } }; rename = nil },cancel:{rename = nil})
         }
+        .sheet(isPresented:Binding(get:{hdrExport != nil},set:{if !$0 {hdrExport = nil}})) { if let url = hdrExport { VStack(spacing:24) { Text("Export HDRI").font(.headline); ShareLink(item:url) { Label("Share HDRI",systemImage:"square.and.arrow.up") }.buttonStyle(.borderedProminent); Button("Done") { hdrExport = nil } }.padding(30).presentationDetents([.medium]) } }
+        .sheet(isPresented:$rebuilding) { VStack(spacing:20) { Text("Reprocessing HDRI").font(.headline); ProgressView(value:rebuildProgress); Text(rebuildStage); Text("Keep McTrack open until finished.").font(.caption) }.padding(30).interactiveDismissDisabled() }
         .alert("Library error",isPresented:Binding(get:{error != nil},set:{if !$0 {error = nil}})) { Button("OK") { error = nil } } message: { Text(error ?? "") }
         .confirmationDialog("Permanently delete selected captures?",isPresented:$confirmDelete,titleVisibility:.visible) {
             Button("Delete \(selection.count) items",role:.destructive) {
@@ -99,6 +103,27 @@ struct CaptureLibrary: View {
                 selection.removeAll(); selecting = false; store.refreshTakes(); revision += 1
             }
             Button("Cancel",role:.cancel) {}
+        }
+    }
+    private func prepareHDR(_ folder: URL) {
+        do {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
+            let clean = title(folder).replacingOccurrences(of:"/",with:"-").replacingOccurrences(of:"\\",with:"-")
+            let url = root.appendingPathComponent(clean.isEmpty ? "Environment.hdr" : clean+".hdr")
+            try FileManager.default.copyItem(at:folder.appendingPathComponent("Environment.hdr"),to:url)
+            hdrExport = url
+        } catch { self.error = error.localizedDescription }
+    }
+    private func reprocess(_ folder: URL) {
+        rebuilding = true; rebuildProgress = 0; rebuildStage = "Loading source images"; UIApplication.shared.isIdleTimerDisabled = true
+        DispatchQueue.global(qos:.userInitiated).async {
+            do {
+                let shots = try HDRArchive.load(folder)
+                guard shots.count == 22 else { throw CocoaError(.fileReadCorruptFile) }
+                _ = try HDRBake.write(shots,to:folder.appendingPathComponent("Environment.hdr")) { value, stage in DispatchQueue.main.async { rebuildProgress = value; rebuildStage = stage } }
+                DispatchQueue.main.async { rebuilding = false; UIApplication.shared.isIdleTimerDisabled = false; revision += 1 }
+            } catch { DispatchQueue.main.async { rebuilding = false; UIApplication.shared.isIdleTimerDisabled = false; self.error = error.localizedDescription } }
         }
     }
     private func row(_ folder: URL) -> some View {
@@ -119,7 +144,8 @@ struct CaptureLibrary: View {
             if !selecting {
                 Button { name = title(folder); rename = folder } label: { Image(systemName:"pencil").frame(width:44,height:44) }.buttonStyle(.plain).foregroundStyle(coral).accessibilityLabel("Rename")
                 if hdr {
-                    ShareLink(item:folder.appendingPathComponent("Environment.hdr")) { Image(systemName:"square.and.arrow.up").frame(width:44,height:44) }.buttonStyle(.plain).foregroundStyle(coral).accessibilityLabel("Export HDRI")
+                    if FileManager.default.fileExists(atPath:folder.appendingPathComponent("Sources").path) { Button { reprocess(folder) } label: { Image(systemName:"arrow.clockwise").frame(width:32,height:44) }.buttonStyle(.plain).foregroundStyle(coral).accessibilityLabel("Reprocess HDRI") }
+                    Button { prepareHDR(folder) } label: { Image(systemName:"square.and.arrow.up").frame(width:44,height:44) }.buttonStyle(.plain).foregroundStyle(coral).accessibilityLabel("Export HDRI")
                 } else {
                     Button { export = folder } label: { Image(systemName:"square.and.arrow.up").frame(width:44,height:44) }.buttonStyle(.plain).foregroundStyle(coral).accessibilityLabel("Export recording")
                 }
@@ -265,7 +291,7 @@ private struct TakePlayback: View {
         }.padding(10).navigationTitle("").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement:.principal) { Button { titleName = LibraryNames.read(data.folder,fallback:data.folder.lastPathComponent); editingTitle = true } label: { HStack { Text(titleName.isEmpty ? LibraryNames.read(data.folder,fallback:data.folder.lastPathComponent) : titleName).lineLimit(1); Image(systemName:"pencil").font(.caption) } }.buttonStyle(.plain) }; ToolbarItemGroup(placement:.topBarTrailing) { Button { data.toggleMute() } label: { Image(systemName: data.muted ? "speaker.slash.fill" : "speaker.wave.2.fill") }.disabled(!data.hasAudio).accessibilityLabel(data.hasAudio ? (data.muted ? "Unmute" : "Mute") : "No recorded audio"); Button { data.player.pause(); export = true } label: { Image(systemName:"square.and.arrow.up") } } }
             .sheet(isPresented:$export) { TakeExportView(folder:data.folder) }
-            .alert("Rename recording",isPresented:$editingTitle) { TextField("Name",text:$titleName); Button("Save") { do { try LibraryNames.write(titleName,to:data.folder) } catch { renameError = true } }; Button("Cancel",role:.cancel) { titleName = LibraryNames.read(data.folder,fallback:data.folder.lastPathComponent) } }
+            .sheet(isPresented:$editingTitle) { RenamePanel(title:"Rename recording",name:$titleName,save:{ do { try LibraryNames.write(titleName,to:data.folder) } catch { renameError = true }; editingTitle = false },cancel:{ titleName = LibraryNames.read(data.folder,fallback:data.folder.lastPathComponent); editingTitle = false }) }
             .alert("Could not save name",isPresented:$renameError) { Button("OK") {} }
             .onDisappear { data.player.pause(); try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
     }

@@ -1,0 +1,42 @@
+import Foundation
+import simd
+import SwiftUI
+import UIKit
+
+// Merged linear radiance plus original processed exposure samples are retained.
+enum HDRArchive {
+    static func matrix(_ m: simd_float4x4) -> [Float] { (0..<4).flatMap { c in (0..<4).map { r in m[c][r] } } }
+    static func matrix(_ m: simd_float3x3) -> [Float] { (0..<3).flatMap { c in (0..<3).map { r in m[c][r] } } }
+    static func save(_ s: HDRShot, folder: URL, id: Int) throws {
+        let base = folder.appendingPathComponent("Sources/merged-\(id)")
+        try s.rgb.withUnsafeBufferPointer { ptr in try Data(buffer:ptr).write(to:base.appendingPathExtension("f32"),options:.atomic) }
+        let info: [String:Any] = ["width":s.w,"height":s.h,"pose":matrix(s.pose),"intrinsics":matrix(s.k)]
+        try JSONSerialization.data(withJSONObject:info).write(to:base.appendingPathExtension("json"),options:.atomic)
+    }
+    static func load(_ folder: URL) throws -> [HDRShot] {
+        let files = try FileManager.default.contentsOfDirectory(at:folder.appendingPathComponent("Sources"),includingPropertiesForKeys:nil).filter { $0.lastPathComponent.hasPrefix("merged-") && $0.pathExtension == "json" }.sorted { $0.path < $1.path }
+        return try files.map { url in
+            guard let d = try JSONSerialization.jsonObject(with:Data(contentsOf:url)) as? [String:Any], let w = d["width"] as? Int, let h = d["height"] as? Int, let p = d["pose"] as? [Float], let k = d["intrinsics"] as? [Float], p.count == 16, k.count == 9, w > 0, h > 0, w <= 4096, h <= 4096 else { throw CocoaError(.fileReadCorruptFile) }
+            let raw = try Data(contentsOf:url.deletingPathExtension().appendingPathExtension("f32"))
+            guard raw.count == w*h*12 else { throw CocoaError(.fileReadCorruptFile) }
+            var rgb = [Float](repeating:0,count:w*h*3)
+            _ = rgb.withUnsafeMutableBytes { raw.copyBytes(to:$0) }
+            let pose = simd_float4x4(columns:(SIMD4(p[0],p[1],p[2],p[3]),SIMD4(p[4],p[5],p[6],p[7]),SIMD4(p[8],p[9],p[10],p[11]),SIMD4(p[12],p[13],p[14],p[15])))
+            let intr = simd_float3x3(columns:(SIMD3(k[0],k[1],k[2]),SIMD3(k[3],k[4],k[5]),SIMD3(k[6],k[7],k[8])))
+            return HDRShot(pose:pose,k:intr,w:w,h:h,rgb:rgb)
+        }
+    }
+}
+struct RenamePanel: View {
+    let title: String
+    @Binding var name: String
+    let save: () -> Void
+    let cancel: () -> Void
+    var body: some View {
+        VStack(alignment:.leading,spacing:20) {
+            Text(title).font(.title2.weight(.semibold))
+            TextField("Capture name",text:$name).font(.body).padding(14).frame(minHeight:54).background(.white.opacity(0.08),in:RoundedRectangle(cornerRadius:12))
+            HStack { Button("Cancel",action:cancel); Spacer(); Button("Save name",action:save).buttonStyle(.borderedProminent).disabled(name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty) }
+        }.padding(24).presentationDetents([.height(250)]).presentationBackground(Color(red:0.075,green:0.08,blue:0.095)).tint(Color(red:1,green:0.32,blue:0.42)).preferredColorScheme(.dark)
+    }
+}

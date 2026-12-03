@@ -38,7 +38,7 @@ struct TakeExportView: View {
                 try fm.createDirectory(at:root,withIntermediateDirectories:true)
                 let target = root.appendingPathComponent(source.lastPathComponent)
                 try fm.copyItem(at:source,to:target)
-                try fm.copyItem(at:selected,to:target.appendingPathComponent("Environment"))
+                let env = target.appendingPathComponent("Environment"); try fm.createDirectory(at:env,withIntermediateDirectories:true); for name in ["Environment.hdr","hdri.json","display_name.txt"] { let file = selected.appendingPathComponent(name); if fm.fileExists(atPath:file.path) { try fm.copyItem(at:file,to:env.appendingPathComponent(name)) } }
                 DispatchQueue.main.async { package = target; busy = false }
             } catch { let message = error.localizedDescription; DispatchQueue.main.async { self.error = message; busy = false } }
         }

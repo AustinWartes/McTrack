@@ -6,8 +6,10 @@ import SceneKit
 import AVFoundation
 import CoreImage
 import simd
+import Vision
+import ImageIO
 
-private struct HDRShot {
+struct HDRShot {
     let pose: simd_float4x4
     let k: simd_float3x3
     let w: Int
@@ -16,7 +18,7 @@ private struct HDRShot {
 }
 
 // First-pass radiance estimate from ARKit's processed camera stream, not RAW.
-private enum HDRBake {
+enum HDRBake {
     static func write(_ shots: [HDRShot], to url: URL, progress: (Double, String) -> Void) throws -> Double {
         let w = 4096, h = 2048
         var data = Data("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y \(h) +X \(w)\n".utf8)
@@ -37,6 +39,7 @@ private enum HDRBake {
                 let a = longitude[x]
                 let d = SIMD4<Float>(Float(cos(lat)*sin(a)), Float(sin(lat)), Float(-cos(lat)*cos(a)), 0)
                 var sum = SIMD3<Float>.zero, total: Float = 0
+                var best = SIMD3<Float>.zero, bestWeight: Float = 0
                 for i in shots.indices {
                     let s = shots[i], q = simd_mul(views[i], d)
                     let z = -q.z
@@ -66,9 +69,13 @@ private enum HDRBake {
                     let contribution: SIMD3<Float> = p * weight
                     sum += contribution
                     total += weight
+                    if weight > bestWeight { bestWeight = weight; best = p }
                 }
                 if total <= 0 { missing += 1; continue }
-                panorama[y*w+x] = sum/total
+                let average = sum/total
+                let disagreement = simd_length(average-best) / max(0.02,simd_length(best))
+                let blend = max(Float(0),min(Float(1),1-disagreement*8))
+                panorama[y*w+x] = best*(1-blend)+average*blend
                 valid[y*w+x] = true
             }
         }
@@ -153,6 +160,7 @@ private final class HDRController: NSObject, ObservableObject, ARSessionDelegate
     private let ci = CIContext()
     private var targets: [SIMD3<Float>] = []
     private var shots: [HDRShot] = []
+    private var sourceFolder: URL?
     private var center: SIMD3<Float>?
     private var baseDuration = 0.01
     private var baseISO: Float = 100
@@ -291,6 +299,14 @@ private final class HDRController: NSObject, ObservableObject, ARSessionDelegate
         let buffer = f.capturedImage
         let k0 = f.camera.intrinsics
         let ratio = Float(max(1e-9,CMTimeGetSeconds(d.exposureDuration)*Double(d.iso)/baseline))
+        let duration = CMTimeGetSeconds(d.exposureDuration), iso = d.iso
+        let pointID = active ?? -1, bracketID = evIndex
+        if sourceFolder == nil {
+            let root = FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("HDRI")
+            let folder = root.appendingPathComponent(UUID().uuidString)
+            do { try FileManager.default.createDirectory(at:folder.appendingPathComponent("Sources"),withIntermediateDirectories:true); sourceFolder = folder } catch { retry(error.localizedDescription); return }
+        }
+        let archive = sourceFolder!
         let token = generation, oldRef = reference, oldAccum = accum, oldWeights = weights
         let finalExposure = evIndex == evs.count-1
         let context = ci
@@ -303,12 +319,28 @@ private final class HDRController: NSObject, ObservableObject, ARSessionDelegate
             var bytes = [UInt8](repeating:0,count:w*h*4)
             bytes.withUnsafeMutableBytes { ptr in if let address = ptr.baseAddress { context.render(resized,toBitmap:address,rowBytes:w*4,bounds:CGRect(x:0,y:0,width:CGFloat(w),height:CGFloat(h)),format:.RGBA8,colorSpace:CGColorSpace(name:CGColorSpace.sRGB)) } }
             var k = k0; k.columns.0.x *= Float(scale); k.columns.1.y *= Float(scale); k.columns.2.x *= Float(scale); k.columns.2.y *= Float(scale)
+            do {
+                let base = archive.appendingPathComponent("Sources/point-\(pointID)-ev-\(bracketID)")
+                try Data(bytes).write(to:base.appendingPathExtension("rgba"),options:.atomic)
+                let info: [String:Any] = ["width":w,"height":h,"pose":HDRArchive.matrix(pose),"intrinsics":HDRArchive.matrix(k),"ratio":ratio,"duration":duration,"iso":iso,"format":"RGBA8 sRGB"]
+                try JSONSerialization.data(withJSONObject:info).write(to:base.appendingPathExtension("json"),options:.atomic)
+            } catch { DispatchQueue.main.async { if self?.generation == token { self?.retry(error.localizedDescription) } }; return }
             let ref = oldRef ?? HDRShot(pose:pose,k:k,w:w,h:h,rgb:[])
             guard ref.w == w, ref.h == h else { DispatchQueue.main.async { if self?.generation == token { self?.retry("Image size changed. Retry point.") } }; return }
             var a = oldRef == nil ? [Float](repeating:0,count:w*h*3) : oldAccum
             var weights = oldRef == nil ? a : oldWeights
             let lut: [Float] = (0...255).map { n in let v = Float(n)/255; return v <= 0.04045 ? v/12.92 : pow((v+0.055)/1.055,2.4) }
-            for i in 0..<w*h { for c in 0..<3 { let n = Int(bytes[i*4+c]); let v = Float(n)/255; let weight = max(Float(0.00001),1-abs(2*v-1)); a[i*3+c] += lut[n]/ratio*weight; weights[i*3+c] += weight } }
+            let relative = simd_mul(simd_inverse(pose),ref.pose)
+            for i in 0..<w*h {
+                let x = Float(i%w), y = Float(i/w)
+                let ray = SIMD4<Float>((x-ref.k.columns.2.x)/ref.k.columns.0.x,(ref.k.columns.2.y-y)/ref.k.columns.1.y,-1,0)
+                let q = simd_mul(relative,ray)
+                guard q.z < -0.01 else { continue }
+                let u = k.columns.0.x*q.x/(-q.z)+k.columns.2.x
+                let v = k.columns.2.y-k.columns.1.y*q.y/(-q.z)
+                guard u >= 0, v >= 0, u < Float(w-1), v < Float(h-1) else { continue }
+                let j = Int(v.rounded())*w+Int(u.rounded())
+                for c in 0..<3 { let n = Int(bytes[j*4+c]); let v = Float(n)/255; let weight = max(Float(0.00001),1-abs(2*v-1)); a[i*3+c] += lut[n]/ratio*weight; weights[i*3+c] += weight } }
             if finalExposure { for i in a.indices { a[i] /= max(weights[i],0.00001) } }
             DispatchQueue.main.async {
                 guard let self = self, self.generation == token else { return }
@@ -318,7 +350,9 @@ private final class HDRController: NSObject, ObservableObject, ARSessionDelegate
                 if !finalExposure { self.setExposure(self.session.currentFrame?.timestamp ?? 0); return }
                 guard let id = self.active else { self.retry("Retry point."); return }
                 if self.center == nil { let p = ref.pose.columns.3; self.center = SIMD3<Float>(p.x,p.y,p.z) }
-                self.shots.append(HDRShot(pose:ref.pose,k:ref.k,w:w,h:h,rgb:a))
+                let shot = HDRShot(pose:ref.pose,k:ref.k,w:w,h:h,rgb:a)
+                do { try HDRArchive.save(shot, folder:archive, id:id) } catch { self.retry(error.localizedDescription); return }
+                self.shots.append(shot)
                 self.recoverExposure()
                 self.completed.insert(id); self.dots.removeAll { $0.id == id }; self.count += 1
                 self.busy = false; self.stableSince = nil; self.active = nil; self.candidate = nil; self.progress = 0
@@ -330,9 +364,9 @@ private final class HDRController: NSObject, ObservableObject, ARSessionDelegate
         }
     }
     private func bake() {
-        stop(); busy = true; message = "Building 4K HDR panorama…"; let captured = shots; let sunDirection = sun
+        stop(); busy = true; message = "Building 4K HDR panorama…"; let captured = shots; let sunDirection = sun; let savedFolder = sourceFolder
         DispatchQueue.global(qos:.userInitiated).async { [weak self] in
-            do { let root = FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("HDRI",isDirectory:true); let folder = root.appendingPathComponent(UUID().uuidString,isDirectory:true); try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true); let url = folder.appendingPathComponent("Environment.hdr"); let missing = try HDRBake.write(captured,to:url) { value, stage in DispatchQueue.main.async { self?.bakeProgress = value; self?.message = stage } }; var meta: [String:Any] = ["uncoveredFraction":missing,"radiance":"approximate processed ARKit exposure brackets","width":4096,"height":2048]; if let s = sunDirection { meta["sunDirectionARKit"] = [s.x,s.y,s.z] }; try JSONSerialization.data(withJSONObject:meta,options:.prettyPrinted).write(to:folder.appendingPathComponent("hdri.json")); DispatchQueue.main.async { self?.output = url; self?.busy = false; self?.message = String(format:"Finished • %.1f%% uncovered",missing*100) } } catch { DispatchQueue.main.async { self?.busy = false; self?.message = error.localizedDescription } }
+            do { let root = FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("HDRI",isDirectory:true); let folder = savedFolder ?? root.appendingPathComponent(UUID().uuidString,isDirectory:true); try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true); let url = folder.appendingPathComponent("Environment.hdr"); let missing = try HDRBake.write(captured,to:url) { value, stage in DispatchQueue.main.async { self?.bakeProgress = value; self?.message = stage } }; var meta: [String:Any] = ["uncoveredFraction":missing,"radiance":"approximate processed ARKit exposure brackets","width":4096,"height":2048]; if let s = sunDirection { meta["sunDirectionARKit"] = [s.x,s.y,s.z] }; try JSONSerialization.data(withJSONObject:meta,options:.prettyPrinted).write(to:folder.appendingPathComponent("hdri.json")); DispatchQueue.main.async { self?.output = url; self?.busy = false; self?.message = String(format:"Finished • %.1f%% uncovered",missing*100) } } catch { DispatchQueue.main.async { self?.busy = false; self?.message = error.localizedDescription } }
         }
     }
 }
