@@ -34,25 +34,38 @@ struct HomeView: View {
     @State private var library = false
     @State private var hdr = false
     @State private var hdrLibrary = false
-    private let coral = Color(red: 1, green: 0.27, blue: 0.36)
+    private let coral = McTrackStyle.accent
+    private func libraryTile(_ title: String, icon: String) -> some View {
+        VStack(spacing: 8) {
+            Image(systemName: icon).font(.system(size: 21, weight: .medium))
+            Text(title).font(.system(size: 14, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.8)
+        }.frame(maxWidth: .infinity).padding(.vertical, 16)
+            .background(McTrackStyle.surface, in: RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(.white.opacity(0.18)))
+            .foregroundStyle(McTrackStyle.text)
+    }
     var body: some View {
         if shooting {
             ContentView(store: store, onHome: { shooting = false })
         } else if hdr {
             HDRCaptureView(close: { hdr = false })
         } else if library {
-            CaptureLibrary(store:store,close:{ library = false })
+            CaptureLibrary(store:store,close:{ library = false }, showTabs:false)
+        } else if hdrLibrary {
+            CaptureLibrary(store:store,close:{ hdrLibrary = false }, showTabs:false, hdr:true)
         } else {
             ZStack {
-                Color(red: 0.045, green: 0.05, blue: 0.065).ignoresSafeArea()
+                McTrackStyle.background.ignoresSafeArea()
                 VStack(spacing: 24) {
-                    HStack(spacing: 0) { Text("Mc").foregroundStyle(.white); Text("Track").foregroundStyle(coral).shadow(color: coral.opacity(0.8), radius: 12) }
-                        .font(.system(size: 52, weight: .bold, design: .rounded)).italic()
+                    McTrackWordmark(size: 76)
                     Text("CAMERA  /  OBJECT TRACKING").font(.system(size: 10, weight: .semibold, design: .monospaced)).tracking(3).foregroundStyle(.secondary)
                     VStack(spacing: 12) {
-                        Button { shooting = true } label: { Label("Start Shooting", systemImage: "viewfinder").frame(maxWidth: .infinity).padding(16).background(coral, in: RoundedRectangle(cornerRadius: 16)).foregroundStyle(.white).shadow(color: coral.opacity(0.35), radius: 12) }
-                        Button { hdr = true } label: { Label("Capture HDRI", systemImage: "globe").frame(maxWidth: .infinity).padding(16).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16)).overlay(RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.2))).foregroundStyle(.white) }
-                        Button { store.refreshTakes(); library = true } label: { Label("Recordings & HDRI Library", systemImage: "folder").frame(maxWidth: .infinity).padding(16).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16)).overlay(RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.2))).foregroundStyle(.white) }
+                        Button { shooting = true } label: { Label("Start Shooting", systemImage: "viewfinder").frame(maxWidth: .infinity).padding(16).background(coral, in: RoundedRectangle(cornerRadius: 16)).foregroundStyle(.white).shadow(color: coral.opacity(0.35), radius: 4) }
+                        Button { hdr = true } label: { Label("Capture HDRI", systemImage: "globe").frame(maxWidth: .infinity).padding(16).background(McTrackStyle.glass(RoundedRectangle(cornerRadius: 16), active: true)).foregroundStyle(.white) }
+                        HStack(spacing: 12) {
+                            Button { store.refreshTakes(); library = true } label: { libraryTile("Recordings", icon: "film") }
+                            Button { hdrLibrary = true } label: { libraryTile("HDRI Library", icon: "globe") }
+                        }.buttonStyle(.plain)
                     }.font(.system(size: 17, weight: .semibold)).frame(maxWidth: 340)
                 }.padding(24)
             }

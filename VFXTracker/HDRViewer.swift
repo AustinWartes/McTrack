@@ -79,13 +79,13 @@ struct HDRViewer: View {
                 VStack {
                     ZStack {
                         Text(LibraryNames.read(folder,fallback:"Environment HDRI")).font(.headline).lineLimit(1)
-                            .padding(.horizontal,18).padding(.vertical,10).background { Capsule().fill(.ultraThinMaterial).overlay { Capsule().fill(.black.opacity(0.10)) } }
-                            .overlay(Capsule().strokeBorder(.white.opacity(0.35),lineWidth:0.7))
+                            .padding(.horizontal,18).padding(.vertical,10).background { McTrackStyle.glass(Capsule()) }
+                            
                             .padding(.horizontal,54)
                         HStack {
                             Button(action:close) { Image(systemName:"chevron.left").frame(width:44,height:44) }
-                                .background { Circle().fill(.ultraThinMaterial).overlay { Circle().fill(.black.opacity(0.10)) } }
-                                .overlay(Circle().strokeBorder(.white.opacity(0.35),lineWidth:0.7))
+                                .background { McTrackStyle.glass(Circle()) }
+                                
                             Spacer()
                         }
                     }
@@ -94,8 +94,8 @@ struct HDRViewer: View {
                         HStack(spacing:18) { motionControls; exposureControls }
                         VStack(spacing:8) { motionControls; exposureControls }
                     }.frame(maxWidth: geo.size.width > geo.size.height ? 520 : .infinity)
-                        .padding(12).background { RoundedRectangle(cornerRadius:20).fill(.ultraThinMaterial).overlay { RoundedRectangle(cornerRadius:20).fill(.black.opacity(0.10)) } }
-                        .overlay(RoundedRectangle(cornerRadius:20).strokeBorder(.white.opacity(0.35),lineWidth:0.7))
+                        .padding(12).background { McTrackStyle.glass(RoundedRectangle(cornerRadius:20)) }
+                        
                 }.foregroundStyle(.white).padding(.horizontal,12).padding(.vertical,4)
             }.onChange(of:geo.size) { _ in reset += 1 }
         }.environment(\.colorScheme,.dark).onAppear { load() }.onDisappear { token = UUID() }
@@ -107,7 +107,7 @@ struct HDRViewer: View {
         }.font(.subheadline)
     }
     private var exposureControls: some View {
-        HStack { Text("EV"); Slider(value:$ev,in:-4...4,step:0.5,onEditingChanged:{ editing in if !editing { load() } }).frame(minWidth:100); Text(String(format:"%+.1f",ev)).monospacedDigit() }.font(.subheadline)
+        HStack { Text("EV"); GlowSlider(value:Binding(get:{ Double(ev) },set:{ ev = Float($0) }),range:-4...4,step:0.5,commit:load).frame(minWidth:100); Text(String(format:"%+.1f",ev)).monospacedDigit() }.font(.subheadline)
     }
     private func load() {
         let id = UUID(); token = id; loading = true; error = nil

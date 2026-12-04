@@ -26,7 +26,10 @@ struct CaptureLibrary: View {
     @ObservedObject var store: TrackingStore
     let close: () -> Void
     var showTabs = true
-    @State private var hdr = false
+    @State private var hdr: Bool
+    init(store: TrackingStore, close: @escaping () -> Void, showTabs: Bool = false, hdr: Bool = false) {
+        self.store = store; self.close = close; self.showTabs = showTabs; self._hdr = State(initialValue: hdr)
+    }
     @State private var playback: URL?
     @State private var hdrPreview: URL?
     @State private var rebuildResult: String?
@@ -44,8 +47,8 @@ struct CaptureLibrary: View {
     @State private var rebuildUseDepth = true
     @State private var rebuildProgress = 0.0
     @State private var rebuildStage = ""
-    private let coral = Color(red:1,green:0.32,blue:0.42)
-    private let charcoal = Color(red:0.075,green:0.08,blue:0.095)
+    private let coral = McTrackStyle.accent
+    private let charcoal = McTrackStyle.background
     private var folders: [URL] {
         if !hdr { return store.takes }
         let root = FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("HDRI")
@@ -69,7 +72,7 @@ struct CaptureLibrary: View {
                     if showTabs {
                         Picker("Library",selection:$hdr) { Text("Recordings").tag(false); Text("HDRI Library").tag(true) }.pickerStyle(.segmented).padding(.horizontal,20).padding(.top,12)
                             .onChange(of:hdr) { _ in selecting = false; selection.removeAll() }
-                    } else { Text("Recordings").font(.headline).padding(.top,12) }
+                    } else { Text(hdr ? "HDRI Library" : "Recordings").font(.headline).padding(.top,12) }
                     HStack {
                         Button(selecting ? "Cancel" : "Select") { selecting.toggle(); selection.removeAll() }.disabled(folders.isEmpty && !selecting)
                         Spacer()
@@ -120,15 +123,13 @@ struct CaptureLibrary: View {
                     VStack(spacing:16) {
                         Image(systemName:"arrow.clockwise").font(.system(size:28,weight:.medium)).foregroundStyle(coral)
                             .frame(width:60,height:60).background(coral.opacity(0.12),in:Circle())
-                        Text("Reprocess HDRI?").font(.title2.weight(.semibold))
+                        Text("Reprocess HDRI").font(.title2.weight(.semibold))
                         Text(title(folder)).font(.headline).lineLimit(1)
-                        Text("Reconstruct this environment using the latest stitching algorithm.").foregroundStyle(.secondary)
-                        Toggle("Depth-assisted alignment",isOn:$rebuildUseDepth).tint(coral)
-                        Text("Off uses photographic alignment only. Older captures automatically use photographic alignment.").font(.caption).foregroundStyle(.secondary)
-                        Text("Your existing HDRI is kept until reconstruction succeeds.").font(.caption).foregroundStyle(.secondary)
+                        HStack { Text("Depth-assisted alignment").font(.subheadline); Spacer(); GlowToggle(value:$rebuildUseDepth).accessibilityLabel("Depth-assisted alignment") }
+                            .padding(12).background(McTrackStyle.surface,in:RoundedRectangle(cornerRadius:12))
                         HStack(spacing:12) {
                             Button { pendingRebuild = nil } label: { Text("Cancel").frame(maxWidth:.infinity).padding(12).background(.white.opacity(0.08),in:RoundedRectangle(cornerRadius:12)) }
-                            Button { pendingRebuild = nil; reprocess(folder,useDepth:rebuildUseDepth) } label: { Text("Reprocess").fontWeight(.semibold).frame(maxWidth:.infinity).padding(12).background(coral,in:RoundedRectangle(cornerRadius:12)).foregroundStyle(.white) }
+                            Button { pendingRebuild = nil; reprocess(folder,useDepth:rebuildUseDepth) } label: { Text("Reprocess").fontWeight(.semibold).frame(maxWidth:.infinity).padding(12).background(coral,in:RoundedRectangle(cornerRadius:12)).foregroundStyle(.white).shadow(color:coral.opacity(0.25),radius:5) }
                         }.buttonStyle(.plain)
                     }.multilineTextAlignment(.center).padding(24).frame(maxWidth:360)
                         .background(charcoal,in:RoundedRectangle(cornerRadius:24))
@@ -176,7 +177,7 @@ struct CaptureLibrary: View {
                 let newHash = SHA256.hash(data:try Data(contentsOf:url,options:.mappedIfSafe))
                 let changed = oldHash != newHash
                 let elapsed = Date().timeIntervalSince(start)
-                let result = String(format:"22 source images • %.1f seconds\n%@\n%.2f%% gap-filled • Stitcher 1.5.3",elapsed,changed ? "HDRI replaced: image bytes changed." : "Reconstruction succeeded: image bytes identical.",missing*100) + "\n" + (rebuilt.warning ?? "Original exposure brackets reconstructed.")
+                let result = String(format:"HDRI ready • %.1f seconds",elapsed) + (rebuilt.warning.map { "\n" + $0 } ?? "")
                 let report: [String:Any] = ["algorithm":"1.5.3","depthRequested":useDepth,"fallback":rebuilt.warning ?? "None","sourceCount":shots.count,"seconds":elapsed,"changed":changed,"uncoveredFraction":missing,"sha256":newHash.map { String(format:"%02x",Int($0)) }.joined(),"date":ISO8601DateFormatter().string(from:Date())]
                 if let data = try? JSONSerialization.data(withJSONObject:report,options:.prettyPrinted) { try? data.write(to:folder.appendingPathComponent("reprocess.json"),options:.atomic) }
                 DispatchQueue.main.async { rebuildProgress = 1; rebuildStage = "Finished"; revision += 1; rebuildResult = result; UIApplication.shared.isIdleTimerDisabled = false }

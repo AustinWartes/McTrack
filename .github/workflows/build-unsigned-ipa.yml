@@ -47,6 +47,23 @@ jobs:
           unzip -q /tmp/opencv-ios.zip -d Vendor
           test -d Vendor/opencv2.framework
 
+      - name: Prepare Teko SemiBold wordmark font
+        run: |
+          mkdir -p VFXTracker/Fonts
+          curl --fail --location --retry 3 'https://raw.githubusercontent.com/google/fonts/main/ofl/teko/Teko%5Bwght%5D.ttf' -o /tmp/Teko.ttf
+          curl --fail --location --retry 3 'https://raw.githubusercontent.com/google/fonts/main/ofl/teko/OFL.txt' -o VFXTracker/Fonts/Teko-OFL.txt
+          python3 -m venv /tmp/mctrack-font-env
+          /tmp/mctrack-font-env/bin/pip install fonttools==4.55.3
+          /tmp/mctrack-font-env/bin/python - <<'PYCODE'
+          from fontTools.ttLib import TTFont
+          from fontTools.varLib.instancer import instantiateVariableFont
+          f = instantiateVariableFont(TTFont('/tmp/Teko.ttf'), {'wght':600}, inplace=True, updateFontNames=True)
+          for record in f['name'].names:
+              if record.nameID == 6:
+                  record.string = 'Teko-SemiBold'.encode(record.getEncoding())
+          f.save('VFXTracker/Fonts/Teko-SemiBold.ttf')
+          PYCODE
+
       - name: Generate Xcode project
         run: xcodegen generate
 

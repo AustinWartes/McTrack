@@ -9,6 +9,9 @@ targets:
     platform: iOS
     sources:
       - path: VFXTracker
+        excludes: [Fonts]
+      - path: VFXTracker/Fonts
+        buildPhase: resources
       - path: AprilTagBridge/TagBridge.c
       - path: AprilTagBridge/HDRFeatures.cpp
       # APRILTAG_C_SOURCES_INSERT_HERE
@@ -38,8 +41,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.artisttools.VFXTracker
-        MARKETING_VERSION: 1.5.3
-        CURRENT_PROJECT_VERSION: 153
+        MARKETING_VERSION: 1.6.0
+        CURRENT_PROJECT_VERSION: 160
         CLANG_CXX_LANGUAGE_STANDARD: c++17
         SWIFT_VERSION: 5.0
         SWIFT_OBJC_BRIDGING_HEADER: AprilTagBridge/TagBridge.h

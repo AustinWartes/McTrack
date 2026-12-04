@@ -570,18 +570,42 @@ struct HDRCaptureView: View {
     @State private var captureName = ""
     @State private var nameError: String?
     let close: () -> Void
-    private let coral = Color(red:1,green:0.32,blue:0.42)
+    private let coral = McTrackStyle.accent
     private func choice(_ title: String, _ subtitle: String, _ symbol: String, _ direct: Bool) -> some View {
         Button { model.direct = direct; selected = true } label: {
             VStack(spacing:16) { Image(systemName:symbol).font(.system(size:58,weight:.light)).foregroundStyle(coral); Text(title).font(.system(.title2,design:.rounded,weight:.semibold)); Text(subtitle).font(.subheadline).foregroundStyle(.white.opacity(0.65)) }
                 .frame(maxWidth:.infinity,maxHeight:.infinity).padding().background(.white.opacity(0.06),in:RoundedRectangle(cornerRadius:24)).overlay(RoundedRectangle(cornerRadius:24).stroke(coral.opacity(0.45)))
         }.buttonStyle(.plain)
     }
+    private func header(_ title: String) -> some View {
+        ZStack {
+            Text(title).font(.headline).padding(.horizontal,18).padding(.vertical,10)
+                .background(McTrackStyle.glass(Capsule())).padding(.horizontal,52)
+            HStack {
+                Button(action:close) { Image(systemName:"chevron.left").frame(width:44,height:44).background(McTrackStyle.glass(Circle())) }
+                    .disabled(model.count == 22 && (model.busy || model.output != nil))
+                Spacer()
+            }
+        }.padding(.horizontal,16).padding(.vertical,8)
+    }
+    private func action(_ title: String, perform: @escaping () -> Void) -> some View {
+        Button(action:perform) { Text(title).font(.subheadline.weight(.semibold)).frame(maxWidth:.infinity).padding(.vertical,12)
+            .background(coral.opacity(0.22),in:RoundedRectangle(cornerRadius:12))
+            .overlay(RoundedRectangle(cornerRadius:12).strokeBorder(coral.opacity(0.85)))
+            .shadow(color:coral.opacity(0.25),radius:5) }.buttonStyle(.plain)
+    }
+    private var progressRing: some View {
+        ZStack {
+            Circle().stroke(.white.opacity(0.18),lineWidth:3)
+            Circle().trim(from:0,to:CGFloat(model.count)/22).stroke(coral,style:StrokeStyle(lineWidth:3,lineCap:.round)).rotationEffect(.degrees(-90)).shadow(color:coral.opacity(0.35),radius:4)
+            Text("\(model.count)/22").font(.caption.monospacedDigit())
+        }.frame(width:48,height:48).padding(10).background(McTrackStyle.glass(RoundedRectangle(cornerRadius:16)))
+    }
     var body: some View {
         Group {
             if !selected {
                 VStack(spacing:16) {
-                    HStack { Button(action:close) { Image(systemName:"chevron.left") }; Spacer(); Text("Capture HDRI").font(.headline); Spacer() }
+                    header("Capture HDRI")
                     Text("Choose your lighting environment").font(.system(.title3,design:.rounded,weight:.semibold)).padding(.vertical,12)
                     GeometryReader { geo in
                         let layout = geo.size.width > geo.size.height * 1.35 ? AnyLayout(HStackLayout(spacing:16)) : AnyLayout(VStackLayout(spacing:16))
@@ -590,11 +614,13 @@ struct HDRCaptureView: View {
                             choice("Indirect / artificial","Shade, overcast or indoor lights","cloud.sun",false)
                         }
                     }
-                }.padding(20).frame(maxWidth:.infinity,maxHeight:.infinity).background(Color(red:0.07,green:0.075,blue:0.09))
+                }.padding(20).frame(maxWidth:.infinity,maxHeight:.infinity).background(McTrackStyle.background)
             } else {
                 GeometryReader { geo in
+                    let landscape = geo.size.width > geo.size.height
+                    let safe = CaptureOrientation.scene?.windows.first(where: { $0.isKeyWindow })?.safeAreaInsets ?? .zero
                     ZStack {
-                        if model.count < 22 { HDRPreview(session:model.session) } else { Color(red:0.07,green:0.075,blue:0.09).ignoresSafeArea() }
+                        if model.count < 22 { HDRPreview(session:model.session) } else { McTrackStyle.background.ignoresSafeArea() }
                         
                         if model.started && model.count < 22 {
                             ForEach(model.dots) { dot in
@@ -611,27 +637,40 @@ struct HDRCaptureView: View {
                                 Image(systemName:"arrowtriangle.up.fill").font(.system(size:15,weight:.bold)).foregroundStyle(coral).shadow(color:.black,radius:3).offset(y:-49).rotationEffect(.degrees(angle))
                             }
                         } else if model.direct && model.sun == nil { Circle().stroke(coral,lineWidth:2).frame(width:76,height:76) }
-                        VStack(spacing:12) {
-                            HStack { Button(action:close) { Image(systemName:"chevron.left").padding(10).background(.black.opacity(0.5),in:Circle()) }.disabled(model.count == 22 && (model.busy || model.output != nil)); Spacer(); Text(model.count == 22 ? "Reconstructing HDRI" : "Capture HDRI").font(.headline); Spacer() }.padding()
+                        if model.count < 22 {
+                            VStack(spacing:0) {
+                                LinearGradient(colors:[.black.opacity(0.48),.clear],startPoint:.top,endPoint:.bottom).frame(height:landscape ? 65 : 105)
+                                Spacer(minLength:0)
+                                LinearGradient(colors:[.clear,.black.opacity(0.55)],startPoint:.top,endPoint:.bottom).frame(height:landscape ? 75 : 145)
+                            }.allowsHitTesting(false)
+                        }
+                        if landscape && model.started && model.count < 22 {
+                            HStack { Spacer(); progressRing }.padding(.trailing, max(16,safe.right + 12))
+                        }
+                        VStack(spacing:8) {
+                            header(model.count == 22 ? "Reconstructing HDRI" : "Capture HDRI")
                             Spacer()
                             if model.count == 22 { Image(systemName: model.output != nil ? "checkmark.circle" : "globe").font(.system(size:54,weight:.light)).foregroundStyle(coral) }
                             VStack(spacing:10) {
                                 Text(model.message).font(.system(.subheadline,design:.rounded,weight:.medium))
                                 if !model.direction.isEmpty && model.count < 22 { Text("For better results, " + model.direction.lowercased()).font(.caption.weight(.semibold)).foregroundStyle(coral) }
                                 if !model.started {
-                                    if model.direct && model.sun == nil { Button("Log Sun Direction") { model.logSun() }.buttonStyle(.borderedProminent); Text("Align using the screen. Never look directly at the sun.").font(.caption) }
-                                    else { Button("Begin Capture") { model.begin() }.buttonStyle(.borderedProminent) }
+                                    if model.direct && model.sun == nil { action("Log Sun Direction") { model.logSun() }; Text("Align using the screen. Never look directly at the sun.").font(.caption) }
+                                    else { action("Begin Capture") { model.begin() } }
                                 } else {
-                                    ProgressView(value:Double(model.count),total:22).tint(coral)
-                                    Text("\(model.count) / 22 points").font(.caption.monospacedDigit())
-                                    if model.output != nil { Button("Name HDRI") { naming = true }.buttonStyle(.borderedProminent); Text("Saved to HDRI Library").font(.caption) }
+                                    if !landscape || model.count == 22 {
+                                        ProgressView(value:Double(model.count),total:22).tint(coral).shadow(color:coral.opacity(0.3),radius:3)
+                                        Text("\(model.count) / 22 points").font(.caption.monospacedDigit())
+                                    }
+                                    if model.output != nil { action("Name HDRI") { naming = true }; Text("Saved to HDRI Library").font(.caption) }
                                     else if model.count == 22 && model.busy { ProgressView(value:model.bakeProgress).tint(coral); Text("\(Int(model.bakeProgress*100))% · Keep McTrack open until finished.").font(.caption) }
                                 }
-                            }.padding().frame(maxWidth: model.count == 22 ? 460 : .infinity).background(.ultraThinMaterial,in:RoundedRectangle(cornerRadius:18)).padding()
+                            }.padding(12).frame(maxWidth: model.count == 22 ? 460 : (landscape ? 340 : 420))
+                                .background(McTrackStyle.glass(RoundedRectangle(cornerRadius:18))).padding(.horizontal,16).padding(.bottom,12)
                             if model.count == 22 { Spacer() }
-                        }
-                    }.onAppear { model.viewport = geo.size; model.run(); UIApplication.shared.isIdleTimerDisabled = true }.onChange(of:geo.size) { size in model.viewport = size }.onDisappear { model.stop(); UIApplication.shared.isIdleTimerDisabled = false }
-                }
+                        }.padding(.top,safe.top).padding(.bottom,safe.bottom).padding(.leading,safe.left).padding(.trailing,safe.right)
+                    }.frame(width:geo.size.width,height:geo.size.height).onAppear { model.viewport = geo.size; model.run(); UIApplication.shared.isIdleTimerDisabled = true }.onChange(of:geo.size) { size in model.viewport = size }.onDisappear { model.stop(); UIApplication.shared.isIdleTimerDisabled = false }
+                }.ignoresSafeArea()
             }
         }.foregroundStyle(.white).tint(coral).preferredColorScheme(.dark)
         .onChange(of:model.output) { url in if url != nil { naming = true } }

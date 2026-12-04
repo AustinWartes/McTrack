@@ -16,41 +16,19 @@ struct ContentView: View {
     @State private var autoWhiteBalance = true
     @State private var cameraFeedback = ""
     @FocusState private var editingDimensions: Bool
-    private let coral = Color(red: 1.0, green: 0.27, blue: 0.36)
+    private let coral = McTrackStyle.accent
     private let brightCoral = Color(red: 1.0, green: 0.69, blue: 0.69)
     private let glass = Color.black.opacity(0.036)
 
     // Tighter additive-style halo: bright inner rim and restrained colored outer light.
     private func glassCapsule(active: Bool = false) -> some View {
-        Capsule()
-            .fill(Color.clear)
-            .background(.ultraThinMaterial, in: Capsule()).environment(\.colorScheme, .dark)
-            .overlay(Capsule().fill(glass))
-            .overlay(Capsule().strokeBorder(active ? LinearGradient(colors: [coral, brightCoral, coral], startPoint: .topLeading, endPoint: .bottomTrailing) : LinearGradient(colors: [.white.opacity(0.30), .white.opacity(0.30)], startPoint: .top, endPoint: .bottom), lineWidth: 1.25))
-            .shadow(color: active ? coral.opacity(0.65) : .clear, radius: 5)
-            .shadow(color: active ? coral.opacity(0.20) : .clear, radius: 12)
+        McTrackStyle.glass(Capsule(), active: active)
     }
     private func glassRounded(_ radius: CGFloat = 18, active: Bool = false) -> some View {
-        RoundedRectangle(cornerRadius: radius)
-            .fill(Color.clear)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: radius)).environment(\.colorScheme, .dark)
-            .overlay(RoundedRectangle(cornerRadius: radius).fill(glass))
-            .overlay(RoundedRectangle(cornerRadius: radius).strokeBorder(active ? LinearGradient(colors: [coral, brightCoral, coral], startPoint: .topLeading, endPoint: .bottomTrailing) : LinearGradient(colors: [.white.opacity(0.33), .white.opacity(0.33)], startPoint: .top, endPoint: .bottom), lineWidth: 1.0))
-            .shadow(color: active ? coral.opacity(0.48) : .clear, radius: 5)
+        McTrackStyle.glass(RoundedRectangle(cornerRadius: radius), active: active)
     }
     private var framedWordmark: some View {
-        HStack(spacing: 0) {
-            Text("Mc")
-                .foregroundStyle(.white)
-                .shadow(color: .white.opacity(0.75), radius: 3)
-                .shadow(color: .white.opacity(0.25), radius: 8)
-            Text("Track")
-                .foregroundStyle(coral)
-                .shadow(color: coral.opacity(0.90), radius: 5)
-                .shadow(color: coral.opacity(0.55), radius: 12)
-        }
-        .font(.system(size: 23, weight: .bold, design: .rounded))
-        .italic()
+        McTrackWordmark(size: 29)
         .padding(.horizontal, 15)
         .padding(.vertical, 5)
         .overlay {
@@ -64,8 +42,7 @@ struct ContentView: View {
                     path.move(to: CGPoint(x: w-arm, y: h)); path.addLine(to: CGPoint(x: w, y: h)); path.addLine(to: CGPoint(x: w, y: h-arm))
                 }
                 .stroke(coral, style: StrokeStyle(lineWidth: 1.55, lineCap: .round, lineJoin: .round))
-                .shadow(color: coral, radius: 5)
-                .shadow(color: coral.opacity(0.85), radius: 12)
+                .shadow(color: coral.opacity(0.25), radius: 3)
             }
         }
     }
@@ -150,7 +127,7 @@ struct ContentView: View {
                 framedWordmark
                 Text(store.status == "Tracking normal" ? "● TRACKING" : "● LIMITED").font(.system(size: 9, weight: .semibold, design: .monospaced)).foregroundStyle(store.status == "Tracking normal" ? .green : .yellow)
                 Spacer()
-                Button { showRigidSettings = false; showCameraSettings.toggle() } label: { Image(systemName: "gearshape").frame(width: 44, height: 44).background(glassCapsule(active: showCameraSettings && !showRigidSettings)) }.disabled(store.recording)
+                Button { showRigidSettings = false; showCameraSettings.toggle() } label: { Image(systemName: "gearshape").frame(width: 44, height: 44).background(glassCapsule(active: showCameraSettings && !showRigidSettings)).shadow(color: showCameraSettings ? coral.opacity(0.55) : .clear, radius: 5) }.disabled(store.recording)
             }
             if showCameraSettings {
                 HStack {
@@ -176,7 +153,7 @@ struct ContentView: View {
                         else { Label(store.canPlaceOrigin ? "Tap to Set Origin" : "Scan Surface", systemImage: "scope") }
                     }
                     .fixedSize(horizontal: true, vertical: false)
-                    .padding(8).background(glassRounded(12))
+                    .padding(8).background(glassRounded(12, active: true))
                 }.font(.system(size: 11, weight: .semibold))
                 HStack(spacing: 8) {
                     Button { store.cycleTrackingMode() } label: { Label(store.trackingMode.title, systemImage: store.trackingMode.symbol).padding(8).background(glassCapsule(active: true)) }.disabled(store.recording)
@@ -288,8 +265,8 @@ struct ContentView: View {
                         }
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 8)
-                            .background(Capsule().strokeBorder(LinearGradient(colors: [coral, brightCoral, coral], startPoint: .leading, endPoint: .trailing), lineWidth: 1.3)
-                                .shadow(color: coral.opacity(0.55), radius: 5))
+                            .background(Capsule().strokeBorder(coral.opacity(0.85), lineWidth: 1.3)
+                                .shadow(color: coral.opacity(0.22), radius: 4))
                     }
                     .disabled(store.recording)
                     .accessibilityLabel("Cycle tracking mode")
@@ -359,7 +336,7 @@ struct ContentView: View {
 }
 
 
-private struct GlowSlider: View {
+struct GlowSlider: View {
     @Binding var value: Double
     let range: ClosedRange<Double>
     let step: Double
@@ -386,7 +363,7 @@ private struct GlowSlider: View {
         }
     }
 }
-private struct GlowToggle: View {
+struct GlowToggle: View {
     @Binding var value: Bool
     var body: some View {
         Button { value.toggle() } label: {
