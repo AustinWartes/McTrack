@@ -40,8 +40,24 @@ enum HDRBracket {
                 guard q.z < -0.01 else { return nil }
                 return SIMD2(k.columns.0.x*q.x/(-q.z)+k.columns.2.x,k.columns.2.y-k.columns.1.y*q.y/(-q.z))
             }
+            var aligned:[UInt8]? = nil
+            var mask=[UInt8](repeating:0,count:w*h)
+            if useDepth, let depth=s.depth, other.shot.w==w,other.shot.h==h {
+                var output=[UInt8](repeating:0,count:w*h*4)
+                let tm=HDRArchive.matrix(t), km=HDRArchive.matrix(s.k), target=HDRArchive.matrix(k)
+                let ok=other.bytes.withUnsafeBufferPointer { src in
+                    depth.values.withUnsafeBufferPointer { d in
+                        tm.withUnsafeBufferPointer { tr in km.withUnsafeBufferPointer { ki in target.withUnsafeBufferPointer { kt in
+                            output.withUnsafeMutableBufferPointer { dst in mask.withUnsafeMutableBufferPointer { valid in
+                                mc_hdr_remap(src.baseAddress,Int32(w),Int32(h),d.baseAddress,Int32(depth.w),Int32(depth.h),tr.baseAddress,ki.baseAddress,kt.baseAddress,dst.baseAddress,valid.baseAddress)
+                            }}
+                        }}}
+                    }
+                }
+                if ok==1 { aligned=output }
+            }
             var warp=HDRBake.LocalWarp(); let n=HDRBake.LocalWarp.size
-            if index != 0 {
+            if index != 0 && aligned == nil {
                 var offsets=warp.offsets, confidence=[Float](repeating:0,count:n*n)
                 for gy in 0..<n { for gx in 0..<n {
                     let x=max(12,min(w-13,Int(Float(gx)*Float(w-1)/Float(n-1)))), y=max(12,min(h-13,Int(Float(gy)*Float(h-1)/Float(n-1))))
@@ -83,14 +99,22 @@ enum HDRBracket {
                 }}
             }
             for y in 0..<h { for x in 0..<w {
-                guard var p=project(Float(x),Float(y)) else { continue }
-                p+=warp.sample(Float(x),Float(y),w,h)
-                guard p.x>=0,p.y>=0,p.x<=Float(other.shot.w-1),p.y<=Float(other.shot.h-1) else { continue }
-                let j=(Int(p.y.rounded())*other.shot.w+Int(p.x.rounded()))*4, i=(y*w+x)*3
+                let j:Int
+                let bytes:[UInt8]
+                if let aligned {
+                    guard mask[y*w+x] != 0 else {continue}
+                    j=(y*w+x)*4;bytes=aligned
+                } else {
+                    guard var p=project(Float(x),Float(y)) else {continue}
+                    p+=warp.sample(Float(x),Float(y),w,h)
+                    guard p.x>=0,p.y>=0,p.x<=Float(other.shot.w-1),p.y<=Float(other.shot.h-1) else {continue}
+                    j=(Int(p.y.rounded())*other.shot.w+Int(p.x.rounded()))*4;bytes=other.bytes
+                }
+                let i=(y*w+x)*3
                 let rj=(y*w+x)*4
-                let rgb=SIMD3<Float>(lut[Int(other.bytes[j])],lut[Int(other.bytes[j+1])],lut[Int(other.bytes[j+2])])/other.ratio
+                let rgb=SIMD3<Float>(lut[Int(bytes[j])],lut[Int(bytes[j+1])],lut[Int(bytes[j+2])])/other.ratio
                 let reference=SIMD3<Float>(lut[Int(ref.bytes[rj])],lut[Int(ref.bytes[rj+1])],lut[Int(ref.bytes[rj+2])])/ref.ratio
-                let peak=Float(max(other.bytes[j],max(other.bytes[j+1],other.bytes[j+2])))/255
+                let peak=Float(max(bytes[j],max(bytes[j+1],bytes[j+2])))/255
                 let refPeak=Float(max(ref.bytes[rj],max(ref.bytes[rj+1],ref.bytes[rj+2])))/255
                 // One weight for the entire RGB triplet. Prefer unclipped samples.
                 let pixel=y*w+x

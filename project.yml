@@ -10,7 +10,17 @@ targets:
     sources:
       - path: VFXTracker
       - path: AprilTagBridge/TagBridge.c
+      - path: AprilTagBridge/HDRFeatures.cpp
       # APRILTAG_C_SOURCES_INSERT_HERE
+    dependencies:
+      - framework: Vendor/opencv2.framework
+        embed: false
+      - sdk: Accelerate.framework
+      - sdk: AVFoundation.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
+      - sdk: CoreGraphics.framework
+      - sdk: QuartzCore.framework
     info:
       path: VFXTracker/Info.plist
       properties:
@@ -28,8 +38,9 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.artisttools.VFXTracker
-        MARKETING_VERSION: 1.5.2
-        CURRENT_PROJECT_VERSION: 152
+        MARKETING_VERSION: 1.5.3
+        CURRENT_PROJECT_VERSION: 153
+        CLANG_CXX_LANGUAGE_STANDARD: c++17
         SWIFT_VERSION: 5.0
         SWIFT_OBJC_BRIDGING_HEADER: AprilTagBridge/TagBridge.h
         HEADER_SEARCH_PATHS: "$(SRCROOT)/AprilTagVendor/apriltag $(SRCROOT)/AprilTagVendor/apriltag/common"

@@ -40,6 +40,13 @@ jobs:
           print(f'Added {len(files)} AprilTag C library files to the source build phase')
           PYCODE
 
+      - name: Fetch pinned OpenCV iOS framework
+        run: |
+          mkdir -p Vendor
+          curl --fail --location --retry 3 https://github.com/opencv/opencv/releases/download/4.10.0/opencv-4.10.0-ios-framework.zip -o /tmp/opencv-ios.zip
+          unzip -q /tmp/opencv-ios.zip -d Vendor
+          test -d Vendor/opencv2.framework
+
       - name: Generate Xcode project
         run: xcodegen generate
 

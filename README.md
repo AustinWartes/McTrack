@@ -1,13 +1,5 @@
-# McTrack 1.5.2 — Advanced stitching candidate
-
-Replace repository contents, preserving .git and personal Git configuration. Build using the existing GitHub Actions workflow and install the unsigned IPA with Sideloadly.
-
-## HDRI
-- Coarse spherical source-label optimization penalizes seams through conflicting image content and strong edges.
-- Narrow interpolated seam transitions retain coherent source regions.
-- Multiscale luminance balancing preserves RGB ratios and attenuates corrections to bright sources. Not a full per-source Laplacian pyramid compositor.
-- Existing exposure merging, depth-assisted alignment toggle, original archives and gap filling retained.
-- Blender 1.5.0 and tracking unchanged. Superseded panorama blending removed.
-
-## Validation
-Swift syntax parsing and standalone seam module type checking passed on Linux. Synthetic seam coverage, periodic interpolation, color-ratio and highlight preservation tests passed. Full Xcode build, actual panorama quality and runtime memory use remain unverified. Room Test 5 raw capture data was not available for offline comparison.
+# McTrack 1.5.3 — HDRI release candidate
+Clean-replace repository contents, preserving .git and personal Git settings.
+GitHub Actions fetches pinned OpenCV 4.10.0 iOS framework and AprilTag. No manual dependency installation intended.
+Depth-assisted path ports Test E: SIFT 2200 features, ratio 0.7, depth validation 18 pixels, 16x16 Gaussian midpoint field, smoothing and continuous linear HDR blending. Production uses all accepted matches. Within brackets smoothly filtered inverse depth predicts translation. Older captures and depth-off mode retain photographic alignment and overlap gain compensation. No hard seams or direct panorama depth projection. Blender 1.5.0 unchanged.
+Swift syntax and ZIP integrity checked. Native type checking, C++ framework compilation, dependency download, Xcode linking, device performance and visual parity unverified. Offline Test E is the reference, not native execution.

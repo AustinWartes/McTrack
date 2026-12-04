@@ -13,3 +13,5 @@ int mc_tag_detect(void *detector, const uint8_t *y, int width, int height, int s
 #ifdef __cplusplus
 }
 #endif
+
+#include "HDRFeatures.h"
