@@ -28,9 +28,9 @@ struct ContentView: View {
         McTrackStyle.glass(RoundedRectangle(cornerRadius: radius), active: active)
     }
     private var framedWordmark: some View {
-        McTrackWordmark(size: 29)
-        .padding(.horizontal, 15)
-        .padding(.vertical, 5)
+        McTrackWordmark(size: 29, recordingGlow: true)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 7)
         .overlay {
             GeometryReader { geo in
                 let w = geo.size.width, h = geo.size.height
@@ -42,7 +42,8 @@ struct ContentView: View {
                     path.move(to: CGPoint(x: w-arm, y: h)); path.addLine(to: CGPoint(x: w, y: h)); path.addLine(to: CGPoint(x: w, y: h-arm))
                 }
                 .stroke(coral, style: StrokeStyle(lineWidth: 1.55, lineCap: .round, lineJoin: .round))
-                .shadow(color: coral.opacity(0.25), radius: 3)
+                .shadow(color: coral.opacity(0.85), radius: 4)
+                .shadow(color: coral.opacity(0.40), radius: 9)
             }
         }
     }

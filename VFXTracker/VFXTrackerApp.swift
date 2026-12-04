@@ -28,6 +28,17 @@ struct VFXTrackerApp: App {
     var body: some Scene { WindowGroup { HomeView().preferredColorScheme(.dark) } }
 }
 
+private struct LibraryPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .overlay(RoundedRectangle(cornerRadius: 16)
+                .strokeBorder(McTrackStyle.accent.opacity(configuration.isPressed ? 0.85 : 0), lineWidth: 1)
+                .shadow(color: McTrackStyle.accent.opacity(configuration.isPressed ? 0.40 : 0), radius: 5)
+                .allowsHitTesting(false))
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
 struct HomeView: View {
     @StateObject private var store = TrackingStore()
     @State private var shooting = false
@@ -57,7 +68,7 @@ struct HomeView: View {
             ZStack {
                 McTrackStyle.background.ignoresSafeArea()
                 VStack(spacing: 24) {
-                    McTrackWordmark(size: 76)
+                    McTrackWordmark(size: 76, accentGlow: true)
                     Text("CAMERA  /  OBJECT TRACKING").font(.system(size: 10, weight: .semibold, design: .monospaced)).tracking(3).foregroundStyle(.secondary)
                     VStack(spacing: 12) {
                         Button { shooting = true } label: { Label("Start Shooting", systemImage: "viewfinder").frame(maxWidth: .infinity).padding(16).background(coral, in: RoundedRectangle(cornerRadius: 16)).foregroundStyle(.white).shadow(color: coral.opacity(0.35), radius: 4) }
@@ -65,7 +76,7 @@ struct HomeView: View {
                         HStack(spacing: 12) {
                             Button { store.refreshTakes(); library = true } label: { libraryTile("Recordings", icon: "film") }
                             Button { hdrLibrary = true } label: { libraryTile("HDRI Library", icon: "globe") }
-                        }.buttonStyle(.plain)
+                        }.buttonStyle(LibraryPressStyle())
                     }.font(.system(size: 17, weight: .semibold)).frame(maxWidth: 340)
                 }.padding(24)
             }

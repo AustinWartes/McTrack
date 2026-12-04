@@ -17,6 +17,8 @@ enum McTrackStyle {
 }
 struct McTrackWordmark: View {
     let size: CGFloat
+    var recordingGlow = false
+    var accentGlow = false
     private static let baseFont: UIFont = {
         if let url = Bundle.main.url(forResource: "Teko-SemiBold", withExtension: "ttf") {
             CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
@@ -25,6 +27,8 @@ struct McTrackWordmark: View {
     }()
     private func letter(_ value: String, scale: CGFloat, color: Color) -> some View {
         Text(value).font(Font(Self.baseFont.withSize(size * scale * Self.baseFont.pointSize / 40))).foregroundStyle(color)
+            .shadow(color: color.opacity(recordingGlow ? 0.65 : (accentGlow && (value == "T" || value == "RACK") ? 0.32 : 0)), radius: recordingGlow ? 3 : 5)
+            .shadow(color: color.opacity(recordingGlow ? 0.28 : 0), radius: 8)
     }
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: size * 0.005) {

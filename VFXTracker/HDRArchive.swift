@@ -55,6 +55,6 @@ struct RenamePanel: View {
             Text(title).font(.title2.weight(.semibold))
             TextField("Capture name",text:$name).font(.body).padding(14).frame(minHeight:54).background(.white.opacity(0.08),in:RoundedRectangle(cornerRadius:12))
             HStack { if let cancel { Button("Cancel",action:cancel) }; Spacer(); Button("Save name",action:save).buttonStyle(.borderedProminent).disabled(name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty) }
-        }.padding(24).presentationDetents([.height(250)]).presentationBackground(Color(red:0.075,green:0.08,blue:0.095)).tint(Color(red:1,green:0.32,blue:0.42)).preferredColorScheme(.dark)
+        }.padding(24).presentationDetents([.height(250)]).presentationBackground(McTrackStyle.background).tint(McTrackStyle.accent).preferredColorScheme(.dark)
     }
 }
