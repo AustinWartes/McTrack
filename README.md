@@ -1,4 +1,5 @@
-# McTrack 1.6.1 — Visual Refinements
+# McTrack 1.6.2 — Final
+Recording wordmark vertical bracket padding reduced from 7 to 2 points per side; horizontal spacing and glow unchanged.
 Shared rename tint, recording wordmark glow and bracket spacing, home accent glow and library pressed-state outlines. No engine changes.
 Clean-replace repository contents, preserving .git and personal Git settings.
 GitHub Actions fetches pinned OpenCV 4.10.0 iOS framework and AprilTag. No manual dependency installation intended.

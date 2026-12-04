@@ -30,7 +30,7 @@ struct ContentView: View {
     private var framedWordmark: some View {
         McTrackWordmark(size: 29, recordingGlow: true)
         .padding(.horizontal, 8)
-        .padding(.vertical, 7)
+        .padding(.vertical, 2)
         .overlay {
             GeometryReader { geo in
                 let w = geo.size.width, h = geo.size.height
